@@ -19,3 +19,6 @@ __pycache__/
 /.agents/
 /.orchestra/
 *.url
+
+# 로컬 동기화·임시 폴더
+/.sync/

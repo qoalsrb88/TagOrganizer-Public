@@ -1,0 +1,8 @@
+# 결정 기록
+
+한 줄에 결정 하나. 날짜 · 결정 · 이유(근거).
+100줄을 넘거나 마일스톤이 완료되면 이전 기록을 `docs/archive/decisions-<단계>.md`로 `git mv`하고 현재 유효한 핵심 결정만 남긴다.
+
+- 2026-11-03 · `TagOrganizer-Public` 공개 저장소를 유일한 활성 개발 정본으로 운영 · 중복 이식 제거 및 일관된 공개 이력 관리
+- 2026-11-06 · 공용 청크 편집기(`extension/editor/`) 모듈 6종을 `tools/sync.py`의 `EDITOR_FILES` 단일 목록으로 `ComfyUI_BMK_Nodes`에 동기화 · 상대 import 누락 및 어댑터 코드 중복 방지
+- 2026-12-12 · 3-Tier 컨텍스트 관리 구조(`AGENTS.md` + `STATE.md` + `docs/decisions.md` + `docs/archive/`) 도입 · 장기 유지보수 시 문서 비대화 및 세션 간 컨텍스트 손실 방지(공개 저장소 위생 기준 준수)
