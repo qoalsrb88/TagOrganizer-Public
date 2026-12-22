@@ -257,7 +257,9 @@ class RequestTests(Workspace):
         self.assertAlmostEqual(api_batch.batch_usd(HAIKU, 150_000, 0), 0.0375)   # 10만 토큰 넘으면 높은 단가
         # 캐시 읽기는 입력 단가의 0.1(Opus 0.05), 1시간 캐시 쓰기는 2배
         self.assertAlmostEqual(api_batch.batch_usd("claude-sonnet-5-5", 0, 0, cache_read=1_000_000), 0.1)
+        self.assertAlmostEqual(api_batch.batch_usd("claude-opus-5-6", 0, 0, cache_read=1_000_000), 0.1)
         self.assertAlmostEqual(api_batch.batch_usd("claude-opus-5-5", 0, 0, cache_read=1_000_000), 0.1)
+        self.assertEqual(api_batch.MODELS["opus"], "claude-opus-5-6")
         self.assertAlmostEqual(api_batch.batch_usd("claude-sonnet-5-5", 0, 0, cache_write=1_000_000), 2.0)
         self.assertEqual(api_batch.estimate_tokens("abc" * 9), 10)
         self.assertEqual(api_batch.estimate_tokens("한글"), 2)

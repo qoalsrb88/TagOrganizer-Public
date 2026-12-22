@@ -40,11 +40,12 @@ API_BASE = "https://api.anthropic.com"
 IGNORED_ENV = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE")
 
 STAGES = ("classify", "review")
-MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
-# USD / 100만 토큰: (입력, 출력, 캐시 읽기 배수). 공개 표준 단가 2026-10-06 — 바뀌면 여기만 고친다. Batch 는 전부 절반.
+MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-6"}
+# USD / 100만 토큰: (입력, 출력, 캐시 읽기 배수). 공개 표준 단가 2026-12-22 — 바뀌면 여기만 고친다. Batch 는 전부 절반.
 PRICES = {
     "claude-haiku-5-5": (0.10, 0.50, 0.1),
     "claude-sonnet-5-5": (2.00, 10.00, 0.1),
+    "claude-opus-5-6": (4.00, 20.00, 0.05),
     "claude-opus-5-5": (4.00, 20.00, 0.05),
 }
 HAIKU_LONG = (0.50, 2.50)       # Haiku 5.5 는 프롬프트가 10만 토큰을 넘으면 이 단가
