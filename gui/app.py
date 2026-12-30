@@ -9,13 +9,14 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import List, Optional, Sequence
 
 from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter,
-    QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from tools import tagdb
@@ -86,6 +87,7 @@ class MainWindow(QMainWindow):
         self.preview_page.open_names.connect(self.editor.set_names)
         self.list_page.add_requested.connect(self.add_extra)
         self.preview_page.add_extra_requested.connect(self.add_extra)
+        self.preview_page.add_extra_hinted.connect(self.add_extra)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.editor.saved.connect(self._saved)
         self.editor.before_save = self._flush_selection
@@ -113,6 +115,7 @@ class MainWindow(QMainWindow):
         menu = self.menuBar().addMenu("파일")
         self.reload_action = QAction("다시 불러오기", self, shortcut=QKeySequence(Qt.Key_F5), triggered=self.reload)
         menu.addAction(self.reload_action)
+        menu.addAction(QAction("확장 로컬 사전 가져오기…", self, triggered=self.import_local_dict))
         menu.addSeparator()
         menu.addAction(QAction("끝내기", self, shortcut=QKeySequence.Quit, triggered=self.close))
         menu = self.menuBar().addMenu("편집")
@@ -220,18 +223,22 @@ class MainWindow(QMainWindow):
         self.editor.refresh()
         self.statusBar().showMessage("되돌림: " + ", ".join(names[:10]) + (" …" if len(names) > 10 else ""), 8000)
 
-    def add_extra(self, names: Sequence[str] = ()) -> None:
-        """확장 DB 에 새 태그(이름만). 더한 뒤 태그 목록을 그 DB 로 거르고 새 태그를 골라 편집 패널에 연다."""
+    def add_extra(self, names: Sequence[str] = (), initial_primary: str = "", hint_text: str = "",
+                  initial_meta: Optional[dict] = None) -> None:
+        """확장 DB 에 새 태그(선택적으로 분류·부위·고유 외형까지 한 번에)."""
         if self.busy:
             return
-        dialog = AddExtraDialog(self.store, names, self)
+        dialog = AddExtraDialog(self.store, names, self, initial_primary=initial_primary,
+                                hint_text=hint_text, initial_meta=initial_meta)
         if dialog.exec() != QDialog.Accepted:
             return
         db, names = dialog.values()
+        fields = dialog.extra_fields()
         if not names:
             return
         try:
-            added, skipped = self.store.add_extra(db, names)
+            added, skipped = (self.store.add_extra(db, names, fields=fields)
+                              if fields else self.store.add_extra(db, names))
         except ConflictError as e:
             QMessageBox.warning(self, "다른 곳에서 바뀜", f"{e}\n\n지금 다시 불러옵니다. 다시 더해 주세요.")
             self.reload()
@@ -247,7 +254,37 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.list_page)
         self.list_page.show_db(db, added)
         self._after_change(added)
-        self.statusBar().showMessage(f"{db_label(db)}에 {len(added)}개 더함 — 분류해 저장하세요(되돌리기로 지움)", 8000)
+        tail = " — 바로 분류 저장됨(되돌리기로 지움)" if fields.get("primary") else " — 분류해 저장하세요(되돌리기로 지움)"
+        self.statusBar().showMessage(f"{db_label(db)}에 {len(added)}개 더함{tail}", 8000)
+
+    def import_local_dict(self) -> None:
+        """크롬 확장 로컬 사전 내보내기 JSON/CSV 를 user.csv 및 local/guess.json 에 병합한다."""
+        if self.busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "확장 로컬 사전·추정 규칙 가져오기", "",
+            "JSON / CSV / 규칙 파일 (*.json *.csv *.txt);;모든 파일 (*)",
+        )
+        if not path:
+            return
+        try:
+            summary = self.store.import_local_dict(Path(path), db="user", update_existing=False, with_guess=True)
+        except ConflictError as e:
+            QMessageBox.warning(self, "다른 곳에서 바뀜", f"{e}\n\n다시 불러온 뒤 시도해 주세요.")
+            self.reload()
+            return
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "가져오지 못함", str(e))
+            return
+        changed = summary["added"] + summary["updated"]
+        if changed:
+            self._after_change(changed)
+        if summary["added_patterns"] or summary["added_no_head"] or summary.get("guess_changed"):
+            self.preview_page.refresh_config()
+        msg = (f"새 태그 +{len(summary['added'])} · 갱신 {len(summary['updated'])} · 건너뜀 {len(summary['skipped'])}"
+               f" · 개인 전역 패턴 +{summary['added_patterns']} · 제외 끝말 +{summary['added_no_head']}")
+        QMessageBox.information(self, "가져오기 완료", msg + "\n\n팩에 반영하려면 작업 탭에서 빌드를 실행하세요.")
+        self.statusBar().showMessage(msg, 8000)
 
     def reload(self) -> None:
         if self.busy:

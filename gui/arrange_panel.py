@@ -308,27 +308,67 @@ class PublishDialog(QDialog):
 
 
 class GuessRulesDialog(QDialog):
-    """배열에 저장하는 추정 패턴(팩 기본 패턴보다 먼저). 한 줄에 `패턴 => 분류 | 부위 부위 | identity | rating=s`.
+    """배열·개인 전역 추정 패턴 편집 + 실시간 팩 영향도 시험.
 
-    규칙의 모든 칸(부위·고유 외형·등급)을 글로 옮기고 되읽는다 — 가져온 배열의 규칙을 열었다 닫아도 그대로.
+    한 줄에 `패턴 => 분류 | 부위 부위 | identity | rating=s`, 추정 차단은 `패턴 => !`.
     """
 
-    def __init__(self, parent, vpack, rules: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(self, parent, vpack, rules: Sequence[Mapping[str, Any]],
+                 eval_pack=None, local_guess: Optional[Mapping[str, Any]] = None,
+                 initial_line: str = "", eval_pack_getter=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("추정 규칙")
         self.vpack = vpack
+        self.eval_pack = eval_pack
+        self.eval_pack_getter = eval_pack_getter
         self.rules: List[Dict[str, Any]] = []
-        self.resize(560, 460)
+        self.local_data: Optional[Dict[str, Any]] = None
+        self.resize(620, 580)
         layout = QVBoxLayout(self)
-        layout.addWidget(theme.caption("내 패턴 — 팩의 기본 패턴보다 먼저 봅니다", "section"))
-        self.edit = QPlainTextEdit("\n".join(self.format_rule(r) for r in rules))
+
+        lines = [self.format_rule(r) for r in rules]
+        if initial_line:
+            lines.append(initial_line)
+        layout.addWidget(theme.caption("이 배열의 패턴 — 개인 전역·팩 기본 패턴보다 먼저 봅니다 (차단은 '패턴 => !')", "section"))
+        self.edit = QPlainTextEdit("\n".join(lines))
         self.edit.setPlaceholderText("holding * => action/holding\n* gauntlets => clothes/handwear | hands\n"
-                                     "* nipples => body/torso | front_torso | rating=q")
+                                     "* relief => !  # 추정 차단")
         layout.addWidget(self.edit, 2)
-        layout.addWidget(theme.caption("기본 패턴(data/guess.json) — 맞는 것이 없으면 끝말(뒤쪽 단어가 팩의 태그인지)을 봅니다",
-                                       "section"))
-        defaults = QPlainTextEdit("\n".join(self.format_rule(r) for r in vpack.guess.get("patterns", ())), readOnly=True)
+
+        self.local_edit: Optional[QPlainTextEdit] = None
+        self.no_head_edit: Optional[QLineEdit] = None
+        if local_guess is not None:
+            layout.addWidget(theme.caption("개인 전역 패턴(local/guess.json) — 이 PC 의 모든 배열에 공통 적용(빌드 시 팩에 병합)",
+                                           "section"))
+            self.local_edit = QPlainTextEdit("\n".join(self.format_rule(r) for r in (local_guess.get("patterns") or ())))
+            self.local_edit.setPlaceholderText("* costume design => clothes\n* relief => !")
+            layout.addWidget(self.local_edit, 1)
+            nh_row = QHBoxLayout()
+            nh_row.addWidget(theme.caption("개인 제외 끝말 (no_head)", "field"))
+            self.no_head_edit = QLineEdit(", ".join(local_guess.get("no_head") or ()))
+            self.no_head_edit.setPlaceholderText("쉼표로 구분 (예: curtain, gold)")
+            nh_row.addWidget(self.no_head_edit, 1)
+            layout.addLayout(nh_row)
+
+        base_patterns = vpack.guess.get("patterns", ())
+        base_nh = vpack.guess.get("no_head", ())
+        nh_note = f" · 제외 끝말: {', '.join(base_nh)}" if base_nh else ""
+        layout.addWidget(theme.caption(f"기본 패턴(data/guess.json){nh_note}", "section"))
+        defaults = QPlainTextEdit("\n".join(self.format_rule(r) for r in base_patterns), readOnly=True)
+        defaults.setMaximumHeight(110)
         layout.addWidget(defaults, 1)
+
+        test_bar = QHBoxLayout()
+        self.test_btn = theme.ghost(QPushButton("패턴 영향도 시험"))
+        self.test_btn.setToolTip("입력한 패턴이 현재 팩의 기존 분류 태그와 얼마나 일치·충돌하는지 미리 확인합니다")
+        self.test_btn.clicked.connect(self._test_impact)
+        test_bar.addWidget(self.test_btn)
+        test_bar.addStretch(1)
+        layout.addLayout(test_bar)
+
+        self.impact = theme.caption("", "muted")
+        self.impact.setWordWrap(True)
+        layout.addWidget(self.impact)
         self.error = theme.caption("", "muted")
         self.error.setWordWrap(True)
         layout.addWidget(self.error)
@@ -339,51 +379,70 @@ class GuessRulesDialog(QDialog):
 
     @staticmethod
     def format_rule(rule: Mapping[str, Any]) -> str:
-        text = f"{rule.get('pattern', '')} => {rule.get('primary', '')}"
-        if rule.get("regions"):
-            text += " | " + " ".join(rule["regions"])
-        if rule.get("identity"):
-            text += " | identity"
-        if rule.get("rating"):
-            text += f" | rating={rule['rating']}"
-        return text
+        from tools import extra
+        return extra.format_guess_rule(rule)
 
     @staticmethod
     def parse(text: str) -> List[Dict[str, Any]]:
-        rules = []
-        for n, line in enumerate(text.splitlines(), 1):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=>" not in line:
-                raise ValueError(f"{n}번째 줄: '패턴 => 분류' 형식이 아닙니다: {line}")
-            pattern, _, rest = line.partition("=>")
-            parts = [p.strip() for p in rest.split("|")]
-            rule: Dict[str, Any] = {"pattern": pattern.strip(), "primary": parts[0]}
-            for extra in parts[1:]:
-                words = extra.replace(",", " ").split()
-                if words == ["identity"]:
-                    rule["identity"] = True
-                elif len(words) == 1 and words[0].startswith("rating="):
-                    rule["rating"] = words[0][len("rating="):]
-                elif words:
-                    rule["regions"] = words
-            rules.append(rule)
-        return rules
+        from tools import extra
+        return extra.parse_guess_lines(text)
+
+    def _test_impact(self) -> None:
+        self.error.setText("")
+        target_pack = self.eval_pack_getter() if self.eval_pack_getter is not None else self.eval_pack
+        if target_pack is None or not hasattr(target_pack, "_rows"):
+            self.impact.setText("미리보기 팩을 만드는 중입니다. 팩 준비가 끝난 뒤 다시 시험하세요.")
+            return
+        try:
+            all_rules = self.parse(self.edit.toPlainText())
+            if self.local_edit is not None:
+                all_rules += self.parse(self.local_edit.toPlainText())
+            core.compile_guess_rules(all_rules, self.vpack)
+        except ValueError as e:
+            self.error.setText(theme.span(str(e), "danger"))
+            return
+        if not all_rules:
+            self.impact.setText("시험할 패턴이 없습니다.")
+            return
+        lines = []
+        for r in all_rules[:8]:
+            ev = core.evaluate_guess_pattern(r["pattern"], r["primary"], target_pack, sample_limit=3)
+            if ev["block"]:
+                lines.append(f"• {ev['pattern']} => ! (기존 태그 {ev['hits']}개 매칭)")
+            elif ev["hits"]:
+                pct = ev["exact"] / ev["hits"] * 100
+                extra_txt = ""
+                if ev["conflicts"]:
+                    sample = ", ".join(f"{c['key']}({c['primary']})" for c in ev["conflicts"][:2])
+                    extra_txt = f" · 충돌 예: {sample}"
+                lines.append(f"• {ev['pattern']} => {ev['primary']}: 기존 {ev['hits']}개 중 정확 {pct:.0f}%{extra_txt}")
+            else:
+                lines.append(f"• {ev['pattern']} => {ev['primary']}: 기존 팩 충돌 없음 (신규 표현)")
+        if len(all_rules) > 8:
+            lines.append(f"… 외 {len(all_rules) - 8}개")
+        self.impact.setText("\n".join(lines))
 
     def _accept(self) -> None:
         try:
             rules = self.parse(self.edit.toPlainText())
             core.compile_guess_rules(rules, self.vpack)
+            local_data = None
+            if self.local_edit is not None:
+                loc_rules = self.parse(self.local_edit.toPlainText())
+                core.compile_guess_rules(loc_rules, self.vpack, "local.guess")
+                nh = [x.strip() for x in (self.no_head_edit.text() if self.no_head_edit else "").split(",") if x.strip()]
+                local_data = {"patterns": loc_rules, "no_head": nh}
         except ValueError as e:
             self.error.setText(theme.span(str(e), "danger"))
             return
         self.rules = rules
+        self.local_data = local_data
         self.accept()
 
 
 class ArrangementPanel(QWidget):
-    changed = Signal()                  # 미리보기를 다시 돌릴 때(배열·덮어쓰기·추정 켜기)
+    changed = Signal()                      # 미리보기를 다시 돌릴 때(배열·덮어쓰기·추정 켜기)
+    local_guess_saved = Signal(dict, object) # (개인 전역 규칙, 편집 시작 시점 파일 sha256)
 
     def __init__(self, config: Mapping[str, Any], folder: Path, settings=None, parent=None,
                  shared: Optional[Path] = None) -> None:
@@ -403,6 +462,7 @@ class ArrangementPanel(QWidget):
         self._blocked: Dict[str, set] = {}                     # report 의 gaze_blocked·pose_blocked
         self._picked: Optional[QLabel] = None                   # 시선 격자 옆의 고른 태그 이름
         self._pose_heads: List[Tuple[QWidget, List[str]]] = []  # 포즈 묶음 머리(이름표 + 첫 칩)와 묶음의 태그
+        self._eval_pack = None
         self._set_config(config)
         self.model = Model(core.arrangement_from_layout(self.vpack, "default"))
         self.saved = self.model.dumps()
@@ -774,13 +834,56 @@ class ArrangementPanel(QWidget):
             self.settings.setValue("arrangement_guess", on)
         self.changed.emit()
 
-    def edit_guess_rules(self) -> None:
-        dialog = GuessRulesDialog(self, self.vpack, self.model.guess)
+    def set_eval_pack(self, pack) -> None:
+        self._eval_pack = pack
+
+    def edit_guess_rules(self, initial_line: str = "") -> None:
+        from tools import tagdb
+        base_config = tagdb.load_config(include_local=False)
+        base_vpack = config_pack(base_config)
+        expected_hash = tagdb.local_guess_hash()
+        local_guess = tagdb.read_local_guess()
+        dialog = GuessRulesDialog(self, base_vpack, self.model.guess,
+                                  eval_pack=self._eval_pack, local_guess=local_guess,
+                                  initial_line=initial_line, eval_pack_getter=lambda: self._eval_pack)
         if dialog.exec() == QDialog.Accepted:
             rules = dialog.rules
             self._apply(lambda: setattr(self.model, "guess", rules))
-            if rules and not self.guess_box.isChecked():
+            if dialog.local_data is not None and dialog.local_data != {
+                "patterns": list(local_guess.get("patterns") or ()),
+                "no_head": list(local_guess.get("no_head") or ()),
+            }:
+                self.local_guess_saved.emit(dialog.local_data, expected_hash)
+            if (rules or (dialog.local_data and dialog.local_data.get("patterns"))) and not self.guess_box.isChecked():
                 self.guess_box.setChecked(True)
+
+    def block_guess_token(self, token_text: str) -> None:
+        """선택한 토큰의 자동 추정을 차단하는 규칙(`토큰 => !`)을 이 배열에 바로 더한다."""
+        key = core.normalize_key(token_text)
+        if not key:
+            return
+        new_rule = {"pattern": key, "primary": core.GUESS_BLOCK}
+        updated = [dict(r) for r in self.model.guess if core.normalize_key(str(r.get("pattern", ""))) != key]
+        updated.insert(0, new_rule)
+        self._apply(lambda: setattr(self.model, "guess", updated))
+        if not self.guess_box.isChecked():
+            self.guess_box.setChecked(True)
+
+    def suggest_guess_rule_for(self, token_text: str, current_primary: str = "",
+                               meta: Optional[Mapping[str, Any]] = None) -> None:
+        """토큰의 끝말 기반 패턴 초안을 만들어 추정 규칙 창을 연다(추정된 regions·identity·rating 도 이어받음)."""
+        words = core.normalize_key(token_text).split()
+        pattern = f"* {words[-1]}" if len(words) >= 2 else core.normalize_key(token_text)
+        target = current_primary if (current_primary and current_primary not in core.SYSTEM_CATEGORIES) else "clothes/detail"
+        rule: Dict[str, Any] = {"pattern": pattern, "primary": target}
+        if meta:
+            if meta.get("regions"):
+                rule["regions"] = list(meta["regions"])
+            if meta.get("identity"):
+                rule["identity"] = True
+            if meta.get("rating"):
+                rule["rating"] = str(meta["rating"])
+        self.edit_guess_rules(initial_line=GuessRulesDialog.format_rule(rule))
 
     # ---- 커스텀 청크 ----
 

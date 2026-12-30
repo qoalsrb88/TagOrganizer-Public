@@ -345,13 +345,24 @@ def build_pack(
         if tag in rows and rows[tag][3] != core.OVERRIDE_TARGETS["pose"]:
             warnings.append(f"rules.quick.pose_scope '{tag}' 는 {core.OVERRIDE_TARGETS['pose']} 가 아닙니다({rows[tag][3]}) — 바뀌지 않음")
     guess = dict(config.get("guess") or {})
+    all_patterns = list(guess.get("rules") or guess.get("patterns") or ())
     try:
-        core.compile_guess_rules(guess.get("patterns", ()), SimpleNamespace(rules=rules, categories=cats), "guess")
+        core.compile_guess_rules(all_patterns, SimpleNamespace(rules=rules, categories=cats), "guess")
     except ValueError as e:
         errors.append(str(e))
+    # 구버전 코어 하위 호환: 차단 규칙('!')이 있으면 patterns 에는 일반 규칙만 남기고,
+    # 새 코어가 읽는 rules 에 원래 우선순위 전체 목록을 보존한다.
+    if any(isinstance(r, Mapping) and str(r.get("primary", "")).strip() == core.GUESS_BLOCK for r in all_patterns):
+        guess["patterns"] = [r for r in all_patterns
+                             if not (isinstance(r, Mapping) and str(r.get("primary", "")).strip() == core.GUESS_BLOCK)]
+        guess["rules"] = all_patterns
+    else:
+        guess.pop("rules", None)
     for head in guess.get("head_categories", ()):
         if head not in cats or head in core.SYSTEM_CATEGORIES:
             errors.append(f"guess.head_categories 에 없는 카테고리입니다: {head}")
+    if "no_head" in guess and not isinstance(guess["no_head"], list):
+        errors.append("guess.no_head 는 문자열 목록이어야 합니다")
     species = guess.get("species") or {}
     for where, value in [("primary", species.get("primary"))] + [("animals", a) for a in species.get("animals", ())]:
         if value and (not _valid_category(value, cats) or value.partition("/")[0] in core.SYSTEM_CATEGORIES):

@@ -9,8 +9,10 @@ const SETTINGS_KEY = "settings";
 const BOXES_KEY = "nai_boxes";
 const MASTERS_KEY = "nai_masters";
 const OVERRIDES_KEY = "nai_overrides";
+export const LOCAL_DICT_KEY = "local_dict";
+export const LOCAL_DICT_FORMAT = "tagorg-local-dict";
 
-let packPromise = null;
+let basePackPromise = null;
 let catalogPromise = null;
 
 async function readDataFile(name) {
@@ -19,16 +21,76 @@ async function readDataFile(name) {
   return response;
 }
 
-export function loadPack() {
-  packPromise ||= (async () => {
+export function loadBasePack() {
+  basePackPromise ||= (async () => {
     const response = await readDataFile("tagpack.json.gz");
     const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
     return new TagPack(await new Response(stream).json());
   })().catch((e) => {
-    packPromise = null;
+    basePackPromise = null;
     throw e;
   });
-  return packPromise;
+  return basePackPromise;
+}
+
+export async function loadLocalDict() {
+  const stored = await chrome.storage.local.get(LOCAL_DICT_KEY);
+  const raw = stored[LOCAL_DICT_KEY] || {};
+  return {
+    custom_tags: Array.isArray(raw.custom_tags) ? raw.custom_tags : [],
+    guess: Array.isArray(raw.guess) ? raw.guess : [],
+    no_head: Array.isArray(raw.no_head) ? raw.no_head : [],
+  };
+}
+
+export async function saveLocalDict(dict) {
+  const clean = {
+    custom_tags: Array.isArray(dict?.custom_tags) ? dict.custom_tags : [],
+    guess: Array.isArray(dict?.guess) ? dict.guess : [],
+    no_head: Array.isArray(dict?.no_head) ? dict.no_head : [],
+  };
+  await chrome.storage.local.set({ [LOCAL_DICT_KEY]: clean });
+  return clean;
+}
+
+export async function loadPack() {
+  const [base, dict] = await Promise.all([loadBasePack(), loadLocalDict()]);
+  if (dict.custom_tags.length || dict.guess.length || dict.no_head.length) {
+    return base.withOverlay(dict.custom_tags, dict.guess, dict.no_head);
+  }
+  return base;
+}
+
+export function formatLocalDictJson(dict) {
+  return JSON.stringify({
+    format: LOCAL_DICT_FORMAT,
+    version: 1,
+    custom_tags: dict?.custom_tags || [],
+    guess: dict?.guess || [],
+    no_head: dict?.no_head || [],
+  }, null, 2) + "\n";
+}
+
+function csvCell(v) {
+  const s = String(v ?? "");
+  return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+}
+
+export function formatLocalDictCsv(dict) {
+  const header = ["name", "primary", "secondary", "rating", "regions", "identity", "status", "by", "confidence", "note", "aliases", "models", "same_as", "use_instead", "ref"];
+  const today = new Date().toISOString().slice(0, 10);
+  const rows = [header.join(",")];
+  for (const t of dict?.custom_tags || []) {
+    const sec = Array.isArray(t.secondary) ? t.secondary.join("|") : String(t.secondary || "");
+    const reg = Array.isArray(t.regions) ? t.regions.join("|") : String(t.regions || "");
+    const ali = Array.isArray(t.aliases) ? t.aliases.join("|") : String(t.aliases || "");
+    const vals = [
+      t.name || "", t.primary || "", sec, t.rating || "", reg, t.identity ? "1" : "",
+      t.primary ? "reviewed" : "", t.primary ? `user:${today}` : "", "", t.note || "", ali, "", "", "", "",
+    ];
+    rows.push(vals.map(csvCell).join(","));
+  }
+  return "\uFEFF" + rows.join("\n") + "\n";
 }
 
 export function loadCatalog() {

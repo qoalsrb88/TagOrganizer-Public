@@ -454,7 +454,7 @@ def tolerate(data: Mapping[str, Any], pack) -> Tuple[Dict[str, Any], List[str]]:
         kept = []
         for rule in guess:
             primary = str(rule.get("primary", "")).strip() if isinstance(rule, dict) else ""
-            if primary and core.Selector.parse(primary).validate(pack.categories):
+            if primary and primary != core.GUESS_BLOCK and core.Selector.parse(primary).validate(pack.categories):
                 notes.append(f"추정 규칙 {rule.get('pattern', '')}: {primary}")
             else:
                 kept.append(rule)

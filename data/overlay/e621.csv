@@ -600,6 +600,7 @@ barbel_(anatomy),e621,body/features,,g,face,1,accepted,claude:2026-10-29,0.9,e62
 bardiche,e621,object/weapon,,g,,,accepted,claude:2026-10-29,0.9,e621 위키: 도끼날 장병기 · e621 함의 polearm · Danbooru 는 바르디슈(나노하) 별칭,,
 bare_breasts,e621,clothes/state,,q,front_torso,,accepted,claude:2026-10-29,0.8,e621 위키: 옷은 입었으나 가슴을 가리지 않음(전라 제외) · 선례 e621 topless,,
 bare_chest,e621,clothes/state,,g,front_torso,,accepted,claude:2026-10-29,0.85,e621 위키: 흉부가 다 드러남 — topless_male 선례 g,,
+bare_hands,e621,clothes/state,,g,hands,,reviewed,user:2026-12-30,,,,
 bareback,e621,action/sexual,,e,,,accepted,claude:2026-10-29,0.85,e621 위키: 콘돔 없이 삽입하는 성행위,,
 bared_teeth,e621,action/expression,body/face,g,face,,accepted,claude:2026-10-29,0.9,e621 위키: 입술을 젖혀 이를 드러냄(으르렁) · 선례 clenched_teeth,,
 barefoot_sandals,e621,,,,,,accepted,claude:2026-10-29,0.95,e621 위키: 발 장신구,,barefoot_sandals_(jewelry)
@@ -6739,6 +6740,7 @@ side_by_side_stereogram,e621,composition/format,,g,,,accepted,claude:2026-10-29,
 side_cap,e621,,,,,,accepted,claude:2026-10-29,0.95,e621 별칭 garrison_cap — 같은 뜻,,garrison_cap
 side_glance,e621,,,,,,accepted,claude:2026-10-29,0.9,곁눈질,,sideways_glance
 side_mouth,e621,,,,,,accepted,claude:2026-10-29,0.9,e621 위키: 얼굴 옆으로 치우친 입,,sideways_mouth
+side_skirt,e621,clothes/bottom,,g,hips|thighs,,reviewed,user:2026-12-30,,,,
 side_slit_clothing,e621,,,,,,accepted,claude:2026-10-29,0.85,위키 없음 · 옆트임 옷,,side_slit
 side_slit_dress,e621,clothes/onepiece,,g,front_torso|back|hips|thighs,,accepted,claude:2026-10-29,0.85,위키 없음 · 옆트임 드레스 — 선례 side_slit·side_slit_shorts,,
 side_view,e621,,,,,,accepted,claude:2026-10-29,0.9,e621 위키: 옆에서 본 모습(지침 §9 <x>_view),,from_side
@@ -8262,6 +8264,7 @@ white_scar,e621,,,,,,accepted,claude:2026-10-29,0.9,같은 뜻 — e621 별칭 w
 white_sclera,e621,body/eyes,,g,eyes,1,accepted,claude:2026-10-29,0.8,e621 위키: 흰자가 흰색(보통 다른 색인 캐릭터일 때) · 선례 colored_sclera,,
 white_seam_underwear,e621,clothes/underwear,,s,hips,,accepted,claude:2026-10-29,0.85,함의 colored_seam_underwear — 솔기가 흰 남성 속옷 · male_underwear 선례,,
 white_sheath,e621,body/lower,,e,front_hips,1,accepted,claude:2026-11-04,0.85,"e621 위키: 흰 칼집, 함의 sheath · 선례 e621 pink_anus(색 수식어)",,
+white_sleeveless_shirt,e621,clothes/top,,g,front_torso|back,,reviewed,user:2026-12-30,,,,
 white_soles,e621,body/features,,g,feet,1,accepted,claude:2026-10-29,0.8,위키 없음 · 흰 발바닥 — 몸 색 무늬(e621 관례),,
 white_speech_bubble,e621,text/in_image,,,,,accepted,claude:2026-10-29,0.9,e621 위키: 흰 말풍선 · 선례 colored_speech_bubble,,
 white_spikes,e621,body/features,,g,,1,accepted,claude:2026-10-29,0.7,위키 없음 · 색 수식어 + 신체 가시 · 선례 spines·back_spikes,,

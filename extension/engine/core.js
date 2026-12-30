@@ -26,6 +26,7 @@ const SYSTEM_CATEGORIES = ["etc", "unknown", "special", "natural"];
 
 const TYPE_CUSTOM = -1;
 const TYPE_GUESS = -2;
+export const GUESS_BLOCK = "!";
 
 const ARRANGEMENT_FORMAT = "tagorg-arrangement";
 const ARRANGEMENT_VERSION = 1;
@@ -133,6 +134,9 @@ const anyIn = (items, set) => {
 
 // ─── 정규화 ──────────────────────────────────────────────────────
 
+const ALNUM_RUN = /[A-Za-z0-9]{2,}/;
+const isKaomojiName = (name) => name.includes("_") && !name.includes("(") && !ALNUM_RUN.test(name);
+
 export function normalizeKey(text, kaomoji = EMPTY_SET) {
   const t = strip(text).toLowerCase();
   if (kaomoji.has(t)) return t;
@@ -163,6 +167,10 @@ export class TagPack {
     this._rows = new Map();
     for (const row of data.tags) this._rows.set(row[0], row);
     this._aliases = new Map(Object.entries(data.aliases || {}));
+    this._overlayInfos = new Map();
+    this._overlayAliases = new Map();
+    this._suggestIndex = null;
+    this._suggestCache = new Map();
     this._db = new Map();
     for (const [db, keys] of Object.entries(data.extra || {})) for (const key of keys) this._db.set(key, db);
     this._site = new Map();
@@ -176,10 +184,15 @@ export class TagPack {
   }
 
   get size() {
-    return this._rows.size;
+    if (!this._overlayInfos.size) return this._rows.size;
+    let extra = 0;
+    for (const k of this._overlayInfos.keys()) if (!this._rows.has(k)) extra += 1;
+    return this._rows.size + extra;
   }
 
   get(key) {
+    const ov = this._overlayInfos.get(key);
+    if (ov !== undefined) return ov;
     const hit = this._infos.get(key);
     if (hit !== undefined) return hit;
     const row = this._rows.get(key);
@@ -206,13 +219,73 @@ export class TagPack {
   resolve(key) {
     const info = this.get(key);
     if (info !== null) return [info, false];
-    const target = this._aliases.get(key);
+    const target = this._overlayAliases.get(key) ?? this._aliases.get(key);
     if (target !== undefined) return [this.get(target), true];
     return [null, false];
   }
 
   isKnown(key) {
-    return this._rows.has(key) || this._aliases.has(key);
+    return this._overlayInfos.has(key) || this._rows.has(key) || this._overlayAliases.has(key) || this._aliases.has(key);
+  }
+
+  withOverlay(customTags = [], extraGuess = [], extraNoHead = []) {
+    const clone = Object.create(TagPack.prototype);
+    clone.version = this.version;
+    clone.taxonomy = this.taxonomy;
+    clone.rules = this.rules;
+    clone.layouts = this.layouts;
+    clone.presets = this.presets;
+    clone.kaomoji = this.kaomoji;
+    clone._rows = this._rows;
+    clone._aliases = this._aliases;
+    clone._db = this._db;
+    clone._site = this._site;
+    clone._infos = this._infos;
+    clone.categories = this.categories;
+    clone._overlayInfos = new Map(this._overlayInfos);
+    clone._overlayAliases = new Map(this._overlayAliases);
+    clone._suggestIndex = this._suggestIndex;
+    clone._suggestCache = new Map();
+    for (const item of customTags || []) {
+      const rawName = strip(String(item?.name ?? ""));
+      if (!rawName) continue;
+      const low = rawName.toLowerCase();
+      const key = isKaomojiName(low) ? low : normalizeKey(rawName, this.kaomoji);
+      if (!key) continue;
+      const primary = strip(String(item.primary || "etc")).toLowerCase();
+      const secondary = strList(item.secondary);
+      const regions = strList(item.regions);
+      const rating = strip(String(item.rating || "")).toLowerCase();
+      const identity = Boolean(item.identity);
+      clone._overlayInfos.set(key, makeInfo({
+        key, type: TYPE_CUSTOM, count: 0, primary, rating, secondary, regions, identity,
+        status: "local", display: rawName, db: "local",
+      }));
+      for (const alias of strList(item.aliases)) {
+        const alow = alias.toLowerCase();
+        const ak = isKaomojiName(alow) ? alow : normalizeKey(alias, this.kaomoji);
+        if (ak && ak !== key) clone._overlayAliases.set(ak, key);
+      }
+    }
+    const extraG = [...(extraGuess || [])];
+    const extraNh = [...(extraNoHead || [])].map((x) => strip(String(x))).filter(Boolean);
+    if (extraG.length || extraNh.length) {
+      const merged = { ...(this.guess || {}) };
+      if (extraG.length) {
+        const baseRules = [...(this.guess?.rules || this.guess?.patterns || [])];
+        const combined = [...extraG, ...baseRules];
+        merged.patterns = combined.filter((r) => strip(String(r?.primary ?? "")) !== GUESS_BLOCK);
+        if (combined.some((r) => strip(String(r?.primary ?? "")) === GUESS_BLOCK)) merged.rules = combined;
+        else delete merged.rules;
+      }
+      if (extraNh.length) merged.no_head = [...new Set([...extraNh, ...(this.guess?.no_head || [])])];
+      clone.guess = merged;
+      clone._guessRules = null;
+    } else {
+      clone.guess = this.guess;
+      clone._guessRules = this._guessRules;
+    }
+    return clone;
   }
 }
 
@@ -870,6 +943,18 @@ function dedupe(tokens) {
 
 // ─── 추정(guess) ─────────────────────────────────────────────────
 
+const PHRASE_MIN_WORDS = 5;
+const ARTICLES = new Set(["a", "an", "the"]);
+const CLAUSE_SPLIT = new Set([
+  "with", "without", "in", "on", "at", "near", "above", "below", "under", "over",
+  "beside", "behind", "around", "along", "across", "through", "into", "onto",
+  "from", "to", "for", "by", "of", "that", "which", "who", "where", "while",
+  "and", "or", "paired", "laced", "tied", "wrapped", "trimmed", "lined", "edged",
+  "decorated", "adorned", "patterned", "covered", "covers", "covering",
+  "divides", "divide", "divided", "hanging", "dangling", "falling", "flowing",
+  "extending", "reaching", "featuring", "showing", "revealing",
+]);
+
 function patternSuffix(pattern) {
   const p = strip(String(pattern));
   if (p.toLowerCase().startsWith("re:") || !p.startsWith("*") || p.slice(1).includes("*")) return "";
@@ -888,7 +973,7 @@ function compileUserRegex(source) {
   }
 }
 
-function compilePattern(pattern) {
+export function compilePattern(pattern) {
   const p = strip(String(pattern));
   if (p.toLowerCase().startsWith("re:")) return compileUserRegex(strip(p.slice(3)));
   const key = normalizeKey(p);
@@ -911,7 +996,7 @@ function strList(value) {
   return items.map((v) => strip(String(v))).filter(Boolean);
 }
 
-function compileGuessRules(items, pack, where = "guess") {
+export function compileGuessRules(items, pack, where = "guess") {
   if (!Array.isArray(items)) throw new Error(`${where} 는 규칙 목록이어야 합니다`);
   const rules = [];
   const errors = [];
@@ -923,10 +1008,13 @@ function compileGuessRules(items, pack, where = "guess") {
     }
     const text = strip(String(item.pattern ?? ""));
     const primary = strip(String(item.primary ?? "")).toLowerCase();
-    const err = primary ? categoryError(primary, pack.categories) : "primary 가 없습니다";
-    if (err) {
-      errors.push(`${where}[${i}] ${err}`);
-      return;
+    const isBlock = primary === GUESS_BLOCK;
+    if (!isBlock) {
+      const err = primary ? categoryError(primary, pack.categories) : "primary 가 없습니다";
+      if (err) {
+        errors.push(`${where}[${i}] ${err}`);
+        return;
+      }
     }
     let regex;
     try {
@@ -935,29 +1023,96 @@ function compileGuessRules(items, pack, where = "guess") {
       errors.push(`${where}[${i}] 패턴이 잘못됐습니다: ${text} (${e.message})`);
       return;
     }
+    if (isBlock) {
+      rules.push({ text, regex, primary: GUESS_BLOCK, regions: [], rating: "", identity: false, suffix: "", block: true });
+      return;
+    }
     const regions = strList(item.regions);
     const bad = regions.filter((r) => vocab.size && !vocab.has(r));
     if (bad.length) errors.push(`${where}[${i}] 없는 부위입니다: ${bad.join(", ")}`);
     const rating = String(item.rating || "");
     if (rating && !RATINGS.includes(rating)) errors.push(`${where}[${i}] rating 은 g/s/q/e 중 하나여야 합니다: ${rating}`);
-    rules.push({ text, regex, primary, regions, rating, identity: Boolean(item.identity), suffix: patternSuffix(text) });
+    rules.push({ text, regex, primary, regions, rating, identity: Boolean(item.identity), suffix: patternSuffix(text), block: false });
   });
   if (errors.length) throw new Error(errors.join("; "));
   return rules;
 }
 
 function packGuessRules(pack) {
-  if (pack._guessRules === null) pack._guessRules = compileGuessRules(pack.guess.patterns || [], pack, "pack.guess");
+  if (pack._guessRules === null) {
+    const raw = pack.guess.rules || pack.guess.patterns || [];
+    pack._guessRules = compileGuessRules(raw, pack, "pack.guess");
+  }
   return pack._guessRules;
 }
 
 const isHeadType = (info) => info.type === 0 || info.type === TYPE_CUSTOM;
 
-function headHit(words, pack, heads) {
-  for (let i = 1; i < words.length; i++) {
-    const [info] = pack.resolve(words.slice(i).join(" "));
-    if (info !== null && isHeadType(info) && heads.has(info.main)) {
+function singularPluralForms(phrase) {
+  const cands = [];
+  if (phrase.endsWith("ies") && phrase.length > 4) cands.push(`${phrase.slice(0, -3)}y`);
+  if (/(?:sh|ch|x|z|s|o)es$/.test(phrase) && phrase.length > 4) cands.push(phrase.slice(0, -2));
+  if (phrase.endsWith("s") && !phrase.endsWith("ss") && phrase.length > 3) cands.push(phrase.slice(0, -1));
+  if (!phrase.endsWith("s")) {
+    cands.push(`${phrase}s`);
+    if (/(?:sh|ch|x|z|o)$/.test(phrase)) cands.push(`${phrase}es`);
+  }
+  return cands;
+}
+
+function resolveHead(phrase, pack, heads, noHead) {
+  if (!phrase || noHead.has(phrase)) return null;
+  const info = pack.get(phrase);
+  if (info !== null && isHeadType(info) && heads.has(info.main) && !noHead.has(info.key)) return info;
+  for (const cand of singularPluralForms(phrase)) {
+    if (noHead.has(cand)) continue;
+    const alt = pack.get(cand);
+    if (alt !== null && isHeadType(alt) && heads.has(alt.main) && !noHead.has(alt.key)) return alt;
+  }
+  return null;
+}
+
+function headHit(words, pack, heads, noHead = EMPTY_SET, allowWhole = false) {
+  const start = allowWhole ? 0 : 1;
+  for (let i = start; i < words.length; i++) {
+    const info = resolveHead(words.slice(i).join(" "), pack, heads, noHead);
+    if (info !== null) {
       return [info, [info.primary, info.regions, info.rating, info.identity, "head:" + info.key]];
+    }
+  }
+  return null;
+}
+
+function clauseHeadHit(words, pack, heads, noHead) {
+  if (words.length < PHRASE_MIN_WORDS || !words.slice(1, -1).some((w) => CLAUSE_SPLIT.has(w))) return null;
+  const clauses = [];
+  let cur = [];
+  for (const w of words) {
+    if (CLAUSE_SPLIT.has(w)) {
+      if (cur.length) {
+        clauses.push(cur);
+        cur = [];
+      }
+    } else {
+      cur.push(w);
+    }
+  }
+  if (cur.length) clauses.push(cur);
+  for (const clause of clauses) {
+    const trimmed = [...clause];
+    while (trimmed.length && ARTICLES.has(trimmed[0])) trimmed.shift();
+    if (!trimmed.length) continue;
+    const hit = headHit(trimmed, pack, heads, noHead, true);
+    if (hit !== null) {
+      const [info, [p, r, rt, idn]] = hit;
+      return [info, [p, r, rt, idn, "phrase:" + info.key]];
+    }
+    if (trimmed.length >= 2) {
+      const hit2 = headHit(trimmed.slice(0, -1), pack, heads, noHead, true);
+      if (hit2 !== null) {
+        const [info, [p, r, rt, idn]] = hit2;
+        return [info, [p, r, rt, idn, "phrase:" + info.key]];
+      }
     }
   }
   return null;
@@ -982,6 +1137,7 @@ function speciesHit(words, pack) {
 }
 
 function guessTokens(tokens, pack, rules, heads) {
+  const noHead = new Set((pack.guess.no_head || []).map((x) => normalizeKey(String(x), pack.kaomoji)).filter(Boolean));
   for (const t of tokens) {
     let key = t.key;
     if (t.kind === "special") {
@@ -992,14 +1148,24 @@ function guessTokens(tokens, pack, rules, heads) {
       continue;
     }
     const words = key.split(" ");
-    const head = headHit(words, pack, heads);
+    const head = headHit(words, pack, heads, noHead);
     let hit = null;
+    let blocked = false;
     for (const rule of rules) {
       if (rule.regex.test(key)) {
+        if (rule.block) {
+          blocked = true;
+          break;
+        }
         hit = [rule.primary, rule.regions, rule.rating, rule.identity, "pattern:" + rule.text];
         if (rule.suffix && head !== null && head[0].key.endsWith(" " + rule.suffix)) hit = head[1];
         break;
       }
+    }
+    if (blocked) continue;
+    if (hit === null) {
+      const ch = clauseHeadHit(words, pack, heads, noHead);
+      if (ch !== null) hit = ch[1];
     }
     if (hit === null && head !== null) hit = head[1];
     if (hit === null) hit = speciesHit(words, pack);
@@ -1010,6 +1176,126 @@ function guessTokens(tokens, pack, rules, heads) {
     t.info = makeInfo({ key, type: TYPE_GUESS, count: 0, primary, rating, secondary: [], regions: [...regions], identity,
       status: "guess", display: t.core || t.text });
   }
+}
+
+function editDistance(a, b, maxDist) {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+  if (a === b) return 0;
+  let prev2 = null;
+  let prev = Array.from({ length: lb + 1 }, (_, j) => j);
+  for (let i = 1; i <= la; i++) {
+    const curr = new Array(lb + 1);
+    curr[0] = i;
+    let rowMin = i;
+    const ca = a[i - 1];
+    for (let j = 1; j <= lb; j++) {
+      const cost = ca === b[j - 1] ? 0 : 1;
+      let v = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (prev2 !== null && i > 1 && j > 1 && ca === b[j - 2] && a[i - 2] === b[j - 1]) {
+        v = Math.min(v, prev2[j - 2] + 1);
+      }
+      curr[j] = v;
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    prev2 = prev;
+    prev = curr;
+  }
+  return prev[lb];
+}
+
+function suggestBuckets(pack) {
+  if (pack._suggestIndex === null) {
+    const byFirst = new Map();
+    const byLast = new Map();
+    for (const [k, row] of pack._rows.entries()) {
+      if (!k || k.length < 2 || k.length > 42) continue;
+      const rtype = Number(row[1]);
+      if (rtype !== 0 && rtype !== TYPE_CUSTOM) continue;
+      const primary = row[3] || "";
+      if (!primary || primary === "etc") continue;
+      const f = k[0];
+      const l = k[k.length - 1];
+      let bf = byFirst.get(f);
+      if (!bf) { bf = []; byFirst.set(f, bf); }
+      bf.push(k);
+      let bl = byLast.get(l);
+      if (!bl) { bl = []; byLast.set(l, bl); }
+      bl.push(k);
+    }
+    pack._suggestIndex = [byFirst, byLast];
+  }
+  return pack._suggestIndex;
+}
+
+export function suggestSimilar(text, pack, limit = 3) {
+  const key = normalizeKey(text, pack.kaomoji);
+  if (!key || pack.isKnown(key) || key.length < 3 || key.length > 40) return [];
+  const cacheKey = `${key}\0${limit}`;
+  const cached = pack._suggestCache.get(cacheKey);
+  if (cached !== undefined) return cached.map((x) => ({ ...x }));
+  const maxDist = key.length <= 5 ? 1 : 2;
+  const first = key[0];
+  const last = key[key.length - 1];
+  const klen = key.length;
+  const hits = [];
+  const seen = new Set();
+  const consider = (k) => {
+    if (seen.has(k) || Math.abs(k.length - klen) > maxDist) return;
+    if (!k || (k[0] !== first && k[k.length - 1] !== last)) return;
+    const d = editDistance(key, k, maxDist);
+    if (d > maxDist) return;
+    const info = pack.get(k);
+    if (info === null || !isHeadType(info) || info.primary === "etc") return;
+    seen.add(k);
+    hits.push([d, -info.count, k, info]);
+  };
+  for (const k of pack._overlayInfos.keys()) consider(k);
+  const [byFirst, byLast] = suggestBuckets(pack);
+  for (const k of byFirst.get(first) || []) consider(k);
+  for (const k of byLast.get(last) || []) consider(k);
+  hits.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0));
+  const out = hits.slice(0, limit).map(([d, , , info]) => ({
+    key: info.key, display: info.display, primary: info.primary, distance: d, count: info.count,
+  }));
+  if (pack._suggestCache.size >= 512) pack._suggestCache.clear();
+  pack._suggestCache.set(cacheKey, out);
+  return out.map((x) => ({ ...x }));
+}
+
+export function evaluateGuessPattern(pattern, primary, pack, sampleLimit = 10) {
+  const compiled = compileGuessRules([{ pattern, primary }], pack, "test")[0];
+  const targetMain = partition(compiled.primary, "/")[0];
+  let hits = 0;
+  let exact = 0;
+  let mainOk = 0;
+  const conflicts = [];
+  const seen = new Set();
+  const scan = (k) => {
+    if (seen.has(k) || !compiled.regex.test(k)) return;
+    const info = pack.get(k);
+    if (info === null || !isHeadType(info) || !info.primary || info.primary === "etc") return;
+    seen.add(k);
+    hits += 1;
+    if (compiled.block) {
+      if (conflicts.length < sampleLimit) conflicts.push({ key: info.key, primary: info.primary });
+      return;
+    }
+    if (info.primary === compiled.primary) {
+      exact += 1;
+      mainOk += 1;
+    } else if (info.main === targetMain) {
+      mainOk += 1;
+      if (conflicts.length < sampleLimit) conflicts.push({ key: info.key, primary: info.primary });
+    } else if (conflicts.length < sampleLimit) {
+      conflicts.push({ key: info.key, primary: info.primary });
+    }
+  };
+  for (const k of pack._overlayInfos.keys()) scan(k);
+  for (const k of pack._rows.keys()) scan(k);
+  return { pattern: compiled.text, primary: compiled.primary, block: compiled.block, hits, exact, main: mainOk, conflicts };
 }
 
 // ─── 크롭·시점·시선·포즈 덮어쓰기 ─────────────────────────────────

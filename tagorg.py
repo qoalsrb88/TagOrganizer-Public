@@ -82,9 +82,11 @@ def _danbooru() -> tuple:
 
 def _cmd_build(args: argparse.Namespace) -> int:
     source, meta = _danbooru()
+    include_local = not getattr(args, "no_local", False)
     try:
         pack, warnings = builder.build_pack(
-            source, meta, tagdb.read_overlay(), tagdb.read_extra(), tagdb.load_config(), tagdb.load_site())
+            source, meta, tagdb.read_overlay(), tagdb.read_extra(),
+            tagdb.load_config(include_local=include_local), tagdb.load_site())
     except builder.BuildError as e:
         print(f"빌드 실패 — 오류 {len(e.errors)}개:", file=sys.stderr)
         for err in e.errors:
@@ -361,13 +363,189 @@ def _cmd_extra_add(args: argparse.Namespace) -> int:
     if not names:
         print("더할 이름이 없습니다 — 이름이나 --file 을 주세요.", file=sys.stderr)
         return 1
-    fields = {k: v for k, v in (("models", args.models), ("note", args.note), ("ref", args.ref)) if v}
+    config = tagdb.load_config()
+    if args.primary:
+        items = [{
+            "name": n, "primary": args.primary, "secondary": args.secondary or "",
+            "rating": args.rating or "", "regions": args.regions or "",
+            "identity": "1" if args.identity else "", "aliases": args.aliases or "",
+            "models": args.models or "", "note": args.note or "", "ref": args.ref or "",
+        } for n in names]
+        rows, added_names, updated_names, skipped, errors = extra.import_tags(
+            items, tagdb.read_extra(), args.db, tagdb.read_source_csv(path), config,
+            by=args.by or "", site=tagdb.load_site(),
+        )
+        if errors:
+            for e in errors:
+                print(f"오류: {e}", file=sys.stderr)
+            return 1
+        _print_extra_add(args.db, len(added_names), skipped, args.dry_run)
+        if updated_names:
+            prefix = "(미리보기) " if args.dry_run else ""
+            print(f"{prefix}{args.db}: 기존 미분류/보류 {len(updated_names)}개 분류 갱신")
+        if not args.dry_run and (added_names or updated_names):
+            tagdb.write_extra(args.db, rows)
+            print(f"→ {tagdb.extra_path(args.db)}")
+        return 0
+    fields = {k: v for k, v in (("models", args.models), ("note", args.note), ("ref", args.ref),
+                                ("aliases", args.aliases)) if v}
     rows, skipped, added = extra.add_names(tagdb.read_extra(), args.db, names, tagdb.read_source_csv(path), fields,
                                            site=tagdb.load_site())
     _print_extra_add(args.db, added, skipped, args.dry_run)
     if not args.dry_run and added:
         tagdb.write_extra(args.db, rows)
         print(f"→ {tagdb.extra_path(args.db)}")
+    return 0
+
+
+def _cmd_extra_import(args: argparse.Namespace) -> int:
+    path, _ = tagdb.current_source()
+    source = tagdb.read_source_csv(path)
+    config = tagdb.load_config(include_local=False)
+    tags, guess_rules, no_head = extra.read_import_file(Path(args.file))
+    if not tags and not (args.with_guess and (guess_rules or no_head)):
+        print("가져올 커스텀 태그가 없습니다.", file=sys.stderr)
+        return 1
+    # 태그·추정 규칙 양쪽을 먼저 전부 검증한 뒤 오류가 없을 때만 저장한다(부분 반영 방지)
+    tag_result = None
+    if tags:
+        tag_result = extra.import_tags(
+            tags, tagdb.read_extra(), args.db, source, config,
+            by=args.by or "", site=tagdb.load_site(), update_existing=args.update,
+        )
+        if tag_result[4]:
+            for e in tag_result[4]:
+                print(f"오류: {e}", file=sys.stderr)
+            return 1
+    guess_result = None
+    guess_expected = tagdb._ANY
+    if args.with_guess and (guess_rules or no_head):
+        guess_expected = tagdb.local_guess_hash()
+        guess_result = extra.merge_local_guess(tagdb.read_local_guess(), guess_rules, no_head, config)
+        if guess_result[3]:
+            for e in guess_result[3]:
+                print(f"추정 규칙 오류: {e}", file=sys.stderr)
+            return 1
+    prefix = "(미리보기) " if args.dry_run else ""
+    extra_target = tagdb.extra_path(args.db)
+    extra_backup = extra_target.read_bytes() if (tag_result is not None and extra_target.is_file()) else None
+    wrote_extra = False
+    if tag_result is not None:
+        rows, added, updated, skipped, _ = tag_result
+        print(f"{prefix}{args.db}: 새로 추가 {len(added)}개 · 갱신 {len(updated)}개 · 건너뜀 {len(skipped)}개")
+        for s in skipped[:15]:
+            print(f"  건너뜀: {s}")
+        if not args.dry_run and (added or updated):
+            tagdb.write_extra(args.db, rows)
+            wrote_extra = True
+            print(f"→ {extra_target}")
+    if guess_result is not None:
+        merged, added_p, added_nh, _ = guess_result
+        print(f"{prefix}개인 전역 추정 규칙(local/guess.json): 패턴 +{added_p} · 제외 끝말 +{added_nh}")
+        if not args.dry_run:
+            try:
+                tagdb.write_local_guess(merged, expected=guess_expected)
+            except Exception:
+                if wrote_extra:
+                    try:
+                        if extra_backup is not None:
+                            tagdb._replace_file(extra_target, extra_backup)
+                        elif extra_target.is_file():
+                            extra_target.unlink()
+                    except Exception:
+                        pass
+                raise
+            print(f"→ {tagdb.LOCAL_GUESS}")
+    elif guess_rules or no_head:
+        print(f"참고: 파일에 추정 규칙 {len(guess_rules)}개·제외 끝말 {len(no_head)}개도 있습니다"
+              f" — 함께 반영하려면 --with-guess 또는 `python tagorg.py guess import {args.file}`")
+    return 0
+
+
+def _cmd_guess_show(args: argparse.Namespace) -> int:
+    base = tagdb.load_config(include_local=False)["guess"]
+    local = tagdb.read_local_guess()
+    loc_p = local.get("patterns") or []
+    loc_nh = local.get("no_head") or []
+    print(f"개인 전역(local/guess.json): 패턴 {len(loc_p)}개 · 제외 끝말 {len(loc_nh)}개")
+    for r in loc_p:
+        print("  " + extra.format_guess_rule(r))
+    if loc_nh:
+        print("  no_head:", ", ".join(loc_nh))
+    base_p = base.get("patterns") or []
+    base_nh = base.get("no_head") or []
+    print(f"\n공용 기본(data/guess.json): 패턴 {len(base_p)}개 · 제외 끝말 {len(base_nh)}개")
+    for r in base_p:
+        print("  " + extra.format_guess_rule(r))
+    if base_nh:
+        print("  no_head:", ", ".join(base_nh))
+    return 0
+
+
+def _cmd_guess_test(args: argparse.Namespace) -> int:
+    pack = core.load_pack(args.pack)
+    if args.pattern:
+        if not args.primary:
+            print("--pattern 을 시험하려면 --primary (또는 '!') 를 함께 주세요.", file=sys.stderr)
+            return 1
+        try:
+            ev = core.evaluate_guess_pattern(args.pattern, args.primary, pack, sample_limit=args.limit)
+        except ValueError as e:
+            print(f"오류: {e}", file=sys.stderr)
+            return 1
+        hits = ev["hits"]
+        if ev["block"]:
+            print(f"차단 패턴 {ev['pattern']} => ! · 기존 분류 태그 중 매칭 {hits:,}개")
+        else:
+            pct = (ev["exact"] / hits * 100) if hits else 0.0
+            mpct = (ev["main"] / hits * 100) if hits else 0.0
+            print(f"패턴 {ev['pattern']} => {ev['primary']} · 기존 태그 {hits:,}개 중"
+                  f" 정확 {ev['exact']:,} ({pct:.1f}%) · 메인 {ev['main']:,} ({mpct:.1f}%)")
+        for c in ev["conflicts"]:
+            print(f"  충돌/매칭 예: {c['key']} ({c['primary']})")
+        return 0
+    if args.text is not None:
+        text = args.text
+    elif args.file:
+        text = Path(args.file).read_text(encoding="utf-8")
+    else:
+        print("--pattern 또는 -t / --file 중 하나를 주세요.", file=sys.stderr)
+        return 1
+    res = core.organize(text, pack, core.Options(input_dialect=args.dialect, guess=True))
+    rep = res.report
+    unk = [t for t in rep["tokens"] if t["kind"] == "unknown" and not t.get("guess")]
+    guessed = [t for t in rep["tokens"] if t.get("guess")]
+    print(f"전체 {rep['counts']['total']} · 추정됨 {len(guessed)} · 미분류 unknown {len(unk)}")
+    if guessed:
+        print("\n[추정됨]")
+        for t in guessed:
+            print(f"  {t['text']}  =>  {t['primary']}  ({t['guess']})")
+    if unk:
+        print("\n[알 수 없음 (미추정)]")
+        for t in unk:
+            sugg = core.suggest_similar(t["text"], pack, limit=2)
+            hint = f"  [혹시: {', '.join(s['key'] for s in sugg)}]" if sugg else ""
+            print(f"  {t['text']}{hint}")
+    return 0
+
+
+def _cmd_guess_import(args: argparse.Namespace) -> int:
+    config = tagdb.load_config(include_local=False)
+    _, guess_rules, no_head = extra.read_import_file(Path(args.file))
+    if not guess_rules and not no_head:
+        print("가져올 추정 규칙이 없습니다.", file=sys.stderr)
+        return 1
+    merged, added_p, added_nh, errors = extra.merge_local_guess(tagdb.read_local_guess(), guess_rules, no_head, config)
+    if errors:
+        for e in errors:
+            print(f"오류: {e}", file=sys.stderr)
+        return 1
+    prefix = "(미리보기) " if args.dry_run else ""
+    print(f"{prefix}개인 전역 추정 규칙(local/guess.json): 패턴 {len(merged['patterns'])}개(+{added_p}) · "
+          f"제외 끝말 {len(merged['no_head'])}개(+{added_nh})")
+    if not args.dry_run:
+        tagdb.write_local_guess(merged)
+        print(f"→ {tagdb.LOCAL_GUESS} (반영: python tagorg.py build)")
     return 0
 
 
@@ -861,6 +1039,11 @@ def _cmd_e621_accept(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
+    no_local = getattr(args, "no_local", False)
+    if no_local and (args.no_build or args.pack):
+        print("오류: --no-local 은 개인 규칙 제외를 보장하기 위해 --no-build·--pack 과 함께 쓸 수 없습니다.",
+              file=sys.stderr)
+        return 2
     if args.to:
         target = Path(args.to)
     elif SYNC_TARGET.exists():
@@ -871,12 +1054,20 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         pack_path = Path(args.pack) if args.pack else tagdb.PACK_PATH
         if not args.no_build and not args.pack:
-            # 미리보기는 build/ 도 바꾸지 않도록 임시 폴더에 빌드한다
-            if args.dry_run:
+            # 미리보기·--no-local 은 build/ 를 바꾸지 않도록 임시 폴더에 빌드한다
+            if args.dry_run or no_local:
                 pack_path = Path(tmp) / "tagpack.json.gz"
-            code = _cmd_build(argparse.Namespace(out=str(pack_path) if args.dry_run else None))
+            code = _cmd_build(argparse.Namespace(
+                out=str(pack_path) if (args.dry_run or no_local) else None,
+                no_local=no_local,
+            ))
             if code:
                 return code
+        if not no_local and not args.pack:
+            local_g = tagdb.read_local_guess()
+            if local_g.get("patterns") or local_g.get("no_head"):
+                print(f"참고: 개인 전역 추정 규칙(local/guess.json) 패턴 {len(local_g.get('patterns') or ())}개 포함됨"
+                      " (공개 배포본은 --no-local 사용)")
         try:
             actions = sync.sync(target, tagdb.ROOT / sync.CORE_REL, pack_path, repo=tagdb.ROOT,
                                 force=args.force, dry_run=args.dry_run)
@@ -897,13 +1088,23 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 
 def _cmd_extension(args: argparse.Namespace) -> int:
-    pack_path = Path(args.pack) if args.pack else tagdb.PACK_PATH
-    if not args.no_build and not args.pack:
-        code = _cmd_build(argparse.Namespace(out=None))
-        if code:
-            return code
-    local = None if args.no_local else tagdb.ROOT / "local" / "arrangements"
-    warnings = extension.write_data(pack_path, local=local)
+    if args.no_local and (args.no_build or args.pack):
+        print("오류: --no-local 은 개인 규칙 제외를 보장하기 위해 --no-build·--pack 과 함께 쓸 수 없습니다.",
+              file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory() as tmp:
+        pack_path = Path(args.pack) if args.pack else tagdb.PACK_PATH
+        if not args.no_build and not args.pack:
+            if args.no_local:
+                pack_path = Path(tmp) / "tagpack.json.gz"
+            code = _cmd_build(argparse.Namespace(
+                out=str(pack_path) if args.no_local else None,
+                no_local=args.no_local,
+            ))
+            if code:
+                return code
+        local = None if args.no_local else tagdb.ROOT / "local" / "arrangements"
+        warnings = extension.write_data(pack_path, local=local)
     for w in warnings:
         print(f"경고: {w}", file=sys.stderr)
     print(f"확장 자료: {extension.EXTENSION / extension.DATA_REL}")
@@ -975,6 +1176,7 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("build", help="런타임 팩 빌드")
     s.add_argument("--out", help=f"출력 경로 (기본 {tagdb.PACK_PATH.relative_to(tagdb.ROOT)})")
+    s.add_argument("--no-local", action="store_true", help="개인 전역 추정 규칙(local/guess.json)을 빼고 공용 설정만으로 빌드")
     s.set_defaults(func=_cmd_build)
 
     s = sub.add_parser("stats", help="분류 진행 현황")
@@ -1108,15 +1310,30 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("extra", help="확장 DB(data/extra) — 원본에 없는 태그 더하기·폐기 태그 받기·현황")
     xsub = s.add_subparsers(dest="extra_cmd", required=True)
-    x = xsub.add_parser("add", help="이름을 확장 DB 에 더함(분류 칸은 비움 — batch --db 나 손으로 분류)")
+    x = xsub.add_parser("add", help="이름을 확장 DB 에 더함(--primary 로 분류까지 한 번에 지정 가능)")
     x.add_argument("db", help="DB ID (model·deprecated·user 등 — 없으면 새 파일)")
     x.add_argument("names", nargs="*", help="태그 이름(공백·밑줄 어느 쪽이든)")
     x.add_argument("--file", nargs="+", help="이름 목록 파일(한 줄에 하나, 또는 tagcomplete CSV 의 첫 칸)")
+    x.add_argument("--primary", help="분류 (예: style/art_style) — 주면 바로 분류·검증까지 한 번에 저장")
+    x.add_argument("--secondary", help="보조 분류(| 로 구분)")
+    x.add_argument("--rating", help="등급(g/s/q/e)")
+    x.add_argument("--regions", help="부위(| 로 구분)")
+    x.add_argument("--identity", action="store_true", help="고유 외형 표시")
+    x.add_argument("--aliases", help="별칭(| 로 구분)")
     x.add_argument("--models", help="새 행의 models 칸 (예: nai|illustrious)")
     x.add_argument("--note", help="새 행의 note 칸")
     x.add_argument("--ref", help="새 행의 ref 칸(근거 링크)")
+    x.add_argument("--by", help="기록자 (기본 user:오늘 날짜)")
     x.add_argument("--dry-run", action="store_true", help="무엇을 더할지 보고 쓰지 않음")
     x.set_defaults(func=_cmd_extra_add)
+    x = xsub.add_parser("import", help="크롬 확장 내보내기 JSON·CSV 를 확장 DB 에 병합(분류 포함)")
+    x.add_argument("file", help="가져올 JSON(tagorg-local-dict) 또는 CSV 파일")
+    x.add_argument("--db", default="user", help="대상 확장 DB ID (기본 user)")
+    x.add_argument("--update", action="store_true", help="같은 DB 에 이미 분류된 태그도 덮어씀")
+    x.add_argument("--with-guess", action="store_true", help="JSON 에 추정 규칙이 있으면 local/guess.json 에도 함께 병합")
+    x.add_argument("--by", help="기록자 (기본 user:오늘 날짜)")
+    x.add_argument("--dry-run", action="store_true", help="무엇을 반영할지 보고 쓰지 않음")
+    x.set_defaults(func=_cmd_extra_import)
     x = xsub.add_parser("deprecated", help="Danbooru 폐기 태그를 받아 deprecated DB 에 새 이름을 더함(사용량은 증거 캐시에)")
     x.add_argument("--delay", type=float, default=0.8, help="요청 사이 간격(초)")
     x.add_argument("--cache", help="증거 캐시 경로 (기본 work/evidence/evidence.json)")
@@ -1124,6 +1341,24 @@ def main(argv=None) -> int:
     x.set_defaults(func=_cmd_extra_deprecated)
     x = xsub.add_parser("stats", help="확장 DB 마다 분류·보류·미분류 수")
     x.set_defaults(func=_cmd_extra_stats)
+
+    s = sub.add_parser("guess", help="추정 규칙 진단·시험·개인 전역(local/guess.json) 관리")
+    gsub = s.add_subparsers(dest="guess_cmd", required=True)
+    x = gsub.add_parser("show", help="현재 활성 개인 전역(local/guess.json)과 공용 기본(data/guess.json) 규칙 표시")
+    x.set_defaults(func=_cmd_guess_show)
+    x = gsub.add_parser("test", help="패턴 정밀도 시험(--pattern --primary) 또는 프롬프트 추정·오타 힌트 진단(-t/--file)")
+    x.add_argument("--pattern", help="시험할 추정 패턴 (예: '* trim')")
+    x.add_argument("--primary", help="시험할 분류 (차단은 '!')")
+    x.add_argument("-t", "--text", help="진단할 프롬프트 글")
+    x.add_argument("--file", help="진단할 프롬프트 파일")
+    x.add_argument("--dialect", default="auto", choices=core.INPUT_DIALECTS, help="입력 문법 (기본 auto)")
+    x.add_argument("--pack", help="태그 팩 경로 (기본 자동 탐색)")
+    x.add_argument("--limit", type=int, default=10, help="충돌 샘플 최대 개수 (기본 10)")
+    x.set_defaults(func=_cmd_guess_test)
+    x = gsub.add_parser("import", help="추정 규칙 파일(JSON 또는 '패턴 => 분류' 텍스트)을 local/guess.json 에 병합")
+    x.add_argument("file", help="가져올 JSON 또는 텍스트 파일")
+    x.add_argument("--dry-run", action="store_true", help="무엇을 병합할지 보고 쓰지 않음")
+    x.set_defaults(func=_cmd_guess_import)
 
     s = sub.add_parser("export", help="내보내기 — 자동완성(tagcomplete)의 extra CSV")
     esub2 = s.add_subparsers(dest="export_cmd", required=True)
@@ -1221,6 +1456,7 @@ def main(argv=None) -> int:
     s.add_argument("--force", action="store_true", help="노드 팩에서 바뀐 파일도 덮어씀")
     s.add_argument("--no-build", action="store_true", help="빌드하지 않고 기존 build/tagpack.json.gz 사용")
     s.add_argument("--pack", help="다른 팩 파일 사용(빌드 생략)")
+    s.add_argument("--no-local", action="store_true", help="개인 전역 추정 규칙(local/guess.json)을 빼고 빌드해 복사")
     s.set_defaults(func=_cmd_sync)
 
     s = sub.add_parser("extension", help="크롬 확장 자료(팩·프리셋 목록)를 extension/data 에 만듦 (빌드 포함)")

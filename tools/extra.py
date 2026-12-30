@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import time
 from datetime import date as _date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 import bmk_tag_organizer_core as core
@@ -279,3 +281,260 @@ def summary(extra: Sequence[Mapping[str, str]]) -> List[str]:
         lines.append(f"{db}: {len(rows):,}행 — 분류 {len(rows) - same - held - todo:,} · 보류(etc) {held:,}"
                      f" · 미분류 {todo:,}" + (f" · same_as {same:,}" if same else ""))
     return lines
+
+
+# ---- 크롬 확장 로컬 사전·추정 규칙 가져오기/병합 ----
+
+LOCAL_DICT_FORMAT = "tagorg-local-dict"
+
+
+def format_guess_rule(rule: Mapping[str, Any]) -> str:
+    """추정 규칙 한 줄 형식: `패턴 => 분류 | 부위 부위 | identity | rating=s` (차단은 `패턴 => !`)."""
+    text = f"{rule.get('pattern', '')} => {rule.get('primary', '')}"
+    if rule.get("primary") == core.GUESS_BLOCK:
+        return text
+    if rule.get("regions"):
+        text += " | " + " ".join(rule["regions"])
+    if rule.get("identity"):
+        text += " | identity"
+    if rule.get("rating"):
+        text += f" | rating={rule['rating']}"
+    return text
+
+
+def parse_guess_lines(text: str) -> List[Dict[str, Any]]:
+    """`패턴 => 분류 | 부위 | identity | rating=s` 또는 `패턴 => !` 줄 목록을 규칙 dict 목록으로."""
+    rules: List[Dict[str, Any]] = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=>" not in line:
+            raise ValueError(f"{n}번째 줄: '패턴 => 분류' 형식이 아닙니다: {line}")
+        pattern, _, rest = line.partition("=>")
+        parts = [p.strip() for p in rest.split("|")]
+        primary = parts[0].strip()
+        rule: Dict[str, Any] = {"pattern": pattern.strip(), "primary": primary}
+        if primary != core.GUESS_BLOCK:
+            for item in parts[1:]:
+                words = item.replace(",", " ").split()
+                if words == ["identity"]:
+                    rule["identity"] = True
+                elif len(words) == 1 and words[0].startswith("rating="):
+                    rule["rating"] = words[0][len("rating="):]
+                elif words:
+                    rule["regions"] = words
+        rules.append(rule)
+    return rules
+
+
+def _join_field(val: Any) -> str:
+    if isinstance(val, (list, tuple)):
+        return LIST_SEP.join(str(x).strip() for x in val if str(x).strip())
+    return str(val or "").strip()
+
+
+def read_import_file(path: Path) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], List[str]]:
+    """확장 로컬 사전 JSON(`tagorg-local-dict`)·규칙 JSON·CSV·텍스트 파일에서 (커스텀 태그, 추정 규칙, no_head)를 읽는다."""
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp949")
+    stripped = text.lstrip()
+    if path.suffix.lower() == ".json" or stripped.startswith("{") or stripped.startswith("["):
+        data = json.loads(text)
+        if isinstance(data, list):
+            # 규칙 목록 또는 태그 목록 자동 판별
+            if data and isinstance(data[0], Mapping) and "pattern" in data[0]:
+                return [], [dict(r) for r in data], []
+            tags = [_normalize_import_tag(r) for r in data if isinstance(r, Mapping) and str(r.get("name", "")).strip()]
+            return tags, [], []
+        if not isinstance(data, Mapping):
+            raise ValueError("JSON 파일은 객체 또는 목록이어야 합니다.")
+        tags = [_normalize_import_tag(r) for r in (data.get("custom_tags") or data.get("tags") or ())
+                if isinstance(r, Mapping) and str(r.get("name", "")).strip()]
+        guess = [dict(r) for r in (data.get("guess") or data.get("patterns") or ()) if isinstance(r, Mapping)]
+        no_head = [str(x).strip() for x in (data.get("no_head") or ()) if str(x).strip()]
+        return tags, guess, no_head
+    # `=>` 가 든 텍스트면 추정 규칙 목록으로 읽는다
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if lines and all("=>" in ln for ln in lines):
+        return [], parse_guess_lines(text), []
+    # CSV (헤더에 name 이 있으면 DictReader, 없으면 이름 목록)
+    rows = list(csv.reader(io.StringIO(text)))
+    if rows and any(c.strip().lower() == "name" for c in rows[0]):
+        reader = csv.DictReader(io.StringIO(text))
+        tags = [_normalize_import_tag(r) for r in reader if str(r.get("name", "")).strip()]
+        return tags, [], []
+    tags = [{"name": n} for n in read_name_file(path)]
+    return tags, [], []
+
+
+def _normalize_import_tag(raw: Mapping[str, Any]) -> Dict[str, str]:
+    ident = raw.get("identity", "")
+    if isinstance(ident, bool):
+        ident_str = "1" if ident else ""
+    else:
+        ident_str = str(ident or "").strip()
+        if ident_str == "0":
+            ident_str = "0"
+    return {
+        "name": str(raw.get("name", "")).strip(),
+        "primary": str(raw.get("primary", "")).strip().lower(),
+        "secondary": _join_field(raw.get("secondary")),
+        "rating": str(raw.get("rating", "")).strip().lower(),
+        "regions": _join_field(raw.get("regions")),
+        "identity": ident_str,
+        "aliases": _join_field(raw.get("aliases")),
+        "models": _join_field(raw.get("models")),
+        "note": str(raw.get("note", "")).strip(),
+        "ref": str(raw.get("ref", "")).strip(),
+    }
+
+
+def import_tags(items: Sequence[Mapping[str, str]], extra_rows: Sequence[Mapping[str, str]], db: str,
+                source: Sequence[SourceTag], config: Mapping[str, Any], by: str = "", status: str = "reviewed",
+                site: Optional[Site] = None, update_existing: bool = False
+                ) -> Tuple[List[Dict[str, str]], List[str], List[str], List[str], List[str]]:
+    """분류값이 포함된 커스텀 태그 목록을 검증해 db 에 병합한다.
+
+    반환: (그 DB 의 전체 행, 새로 추가한 이름, 분류 갱신한 이름, 건너뛴 항목, 오류 목록).
+    오류가 하나라도 있으면 아무것도 바꾸지 않는다.
+    """
+    cats = category_ids(config["taxonomy"])
+    regions = set(config["rules"].get("regions", ()))
+    seen = known(source, extra_rows, site)
+    rows = [dict(r) for r in extra_rows if r.get("db") == db]
+    by_key = {tag_name(r.get("name", "")): i for i, r in enumerate(rows)}
+    who = by or f"user:{_date.today().isoformat()}"
+    errors: List[str] = []
+    staged: List[Tuple[str, Dict[str, str], Optional[int]]] = []
+    skipped: List[str] = []
+    batch_keys: set = set()
+
+    for idx, raw in enumerate(items, 1):
+        norm = _normalize_import_tag(raw)
+        name = key = tag_name(norm["name"])
+        if not key:
+            continue
+        if key in batch_keys:
+            skipped.append(f"{norm['name']} (파일 안 중복)")
+            continue
+        batch_keys.add(key)
+        if norm["primary"]:
+            errs = batch.validate_row(norm, cats, regions)
+            if errs:
+                errors.append(f"{idx}번째 '{norm['name']}': " + ", ".join(errs))
+                continue
+        existing_idx = by_key.get(key)
+        if existing_idx is not None:
+            cur = rows[existing_idx]
+            if cur.get("same_as"):
+                skipped.append(f"{norm['name']} ({db}:{cur['name']} same_as → {cur['same_as']} 행은 분류를 덮지 않음)")
+                continue
+            if norm["primary"] and (update_existing or not cur.get("primary") or cur.get("primary") == "etc"):
+                staged.append((name, norm, existing_idx))
+            else:
+                skipped.append(f"{norm['name']} ({db}:{cur['name']} 이미 있음)")
+            continue
+        if key in seen:
+            skipped.append(f"{norm['name']} ({seen[key]})")
+            continue
+        staged.append((name, norm, None))
+
+    if errors:
+        return rows, [], [], skipped, errors
+
+    added: List[str] = []
+    updated: List[str] = []
+    for name, norm, existing_idx in staged:
+        if existing_idx is not None:
+            row = rows[existing_idx]
+            row["primary"] = norm["primary"]
+            row["secondary"] = norm["secondary"]
+            row["rating"] = norm["rating"]
+            row["regions"] = norm["regions"]
+            row["identity"] = norm["identity"]
+            row["status"] = status
+            row["by"] = who
+            if norm["note"]:
+                row["note"] = norm["note"]
+            if norm["aliases"]:
+                merged_aliases = list(dict.fromkeys([*split_list(row.get("aliases")), *split_list(norm["aliases"])]))
+                row["aliases"] = LIST_SEP.join(merged_aliases)
+            updated.append(name)
+        else:
+            row = {k: "" for k in EXTRA_FIELDS}
+            row.update(
+                name=name, db=db, primary=norm["primary"], secondary=norm["secondary"],
+                rating=norm["rating"], regions=norm["regions"], identity=norm["identity"],
+                aliases=norm["aliases"], models=norm["models"], note=norm["note"], ref=norm["ref"],
+                status=status if norm["primary"] else "", by=who if norm["primary"] else "",
+            )
+            rows.append(row)
+            added.append(name)
+    return rows, added, updated, skipped, []
+
+
+def merge_local_guess(existing: Mapping[str, Any], incoming_patterns: Sequence[Mapping[str, Any]],
+                      incoming_no_head: Sequence[str], config: Mapping[str, Any]
+                      ) -> Tuple[Dict[str, Any], int, int, List[str]]:
+    """개인 전역 추정 규칙(local/guess.json)에 새 패턴·no_head 를 검증 후 병합한다.
+
+    새로 가져온 규칙은 입력 상대 순서를 보존한 채 기존 규칙보다 앞(최우선)에 놓아 차단 규칙 등의 우선순위가
+    역전되지 않게 한다. 문자열형 regions 도 정규화하고 최종 병합 목록 전체를 다시 검증한다.
+    """
+    cats = category_ids(config["taxonomy"])
+    vpack = SimpleNamespace(rules=config["rules"], categories=cats)
+    try:
+        core.compile_guess_rules(incoming_patterns, vpack, "guess")
+    except ValueError as e:
+        return dict(existing), 0, 0, [str(e)]
+
+    def clean_rule(r: Mapping[str, Any]) -> Dict[str, Any]:
+        clean: Dict[str, Any] = {"pattern": str(r.get("pattern", "")).strip(),
+                                 "primary": str(r.get("primary", "")).strip().lower()}
+        if clean["primary"] != core.GUESS_BLOCK:
+            regs = core._str_list(r.get("regions"))
+            if regs:
+                clean["regions"] = regs
+            if r.get("identity"):
+                clean["identity"] = True
+            if r.get("rating"):
+                clean["rating"] = str(r["rating"]).strip().lower()
+        return clean
+
+    cur_patterns = [clean_rule(r) for r in (existing.get("patterns") or ()) if isinstance(r, Mapping)]
+    existing_keys = {core.normalize_key(r["pattern"]) for r in cur_patterns}
+    new_list: List[Dict[str, Any]] = []
+    incoming_keys: set = set()
+    added_p = 0
+    for r in incoming_patterns:
+        c = clean_rule(r)
+        pk = core.normalize_key(c["pattern"])
+        if pk in incoming_keys:
+            continue
+        incoming_keys.add(pk)
+        new_list.append(c)
+        if pk not in existing_keys:
+            added_p += 1
+    merged_patterns = new_list + [r for r in cur_patterns if core.normalize_key(r["pattern"]) not in incoming_keys]
+    try:
+        core.compile_guess_rules(merged_patterns, vpack, "local.guess")
+    except ValueError as e:
+        return dict(existing), 0, 0, [str(e)]
+
+    cur_nh = [str(x).strip() for x in (existing.get("no_head") or ()) if str(x).strip()]
+    nh_set = {core.normalize_key(x) for x in cur_nh}
+    added_nh = 0
+    for x in incoming_no_head:
+        s = str(x).strip()
+        if not s:
+            continue
+        k = core.normalize_key(s)
+        if k not in nh_set:
+            nh_set.add(k)
+            cur_nh.append(s)
+            added_nh += 1
+    return {"patterns": merged_patterns, "no_head": cur_nh}, added_p, added_nh, []

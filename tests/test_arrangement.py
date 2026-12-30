@@ -855,6 +855,63 @@ class GuessTests(unittest.TestCase):
         rule = core.compile_guess_rules([{"pattern": "re:^x+ y$", "primary": "body"}], p)[0]
         self.assertTrue(rule.regex.fullmatch("xx y"))
         self.assertFalse(core.compile_pattern("holding *").fullmatch("holdings x"))
+        block = core.compile_guess_rules([{"pattern": "* relief", "primary": core.GUESS_BLOCK}], p)[0]
+        self.assertTrue(block.block)
+
+    def test_guess_block_rule_stops_fallback(self):
+        arr = arrangement([["clothes"]], {"clothes": {"members": ["clothes"]}},
+                          guess=[{"pattern": "* shoes", "primary": core.GUESS_BLOCK}])
+        r = run("big shoes, big shirt", guess=True, arrangement=arr)
+        by_text = {t["text"]: t for t in r.report["tokens"]}
+        self.assertEqual(by_text["big shoes"]["primary"], "unknown")
+        self.assertNotIn("guess", by_text["big shoes"])
+        self.assertEqual(by_text["big shirt"]["primary"], "clothes/top")
+
+    def test_head_blocks_aliases_allows_singular_plural_and_no_head(self):
+        p = pack()
+        # 별칭(longhair -> long hair)은 끝말 추정에서 타지 않는다
+        r = core.organize("shiny longhair, big shoe", p, core.Options(guess=True))
+        by_text = {t["text"]: t for t in r.report["tokens"]}
+        self.assertEqual(by_text["shiny longhair"]["primary"], "unknown")
+        # 단수 'shoe' -> 복수 정식 태그 'shoes' 로 폴백된다
+        self.assertEqual(by_text["big shoe"]["primary"], "clothes/footwear")
+        self.assertEqual(by_text["big shoe"]["guess"], "head:shoes")
+        # no_head 에 넣은 끝말은 추정하지 않는다
+        ov = p.with_overlay(extra_no_head=["shoes"])
+        r2 = core.organize("big shoes, big shoe", ov, core.Options(guess=True))
+        self.assertTrue(all(t["primary"] == "unknown" for t in r2.report["tokens"]))
+
+    def test_long_natural_phrase_np_head(self):
+        p = pack()
+        # shoes(clothes/footwear), shirt(clothes/top), hair(body/hair) 를 활용한 5단어+ 전치사·관계절 문장
+        prompt = ("flared white shirt panels with dark buttons near the hem, "
+                  "side band of the shoes covers the bare upper body")
+        r = core.organize(prompt, p, core.Options(guess=True))
+        by_text = {t["text"]: t for t in r.report["tokens"]}
+        self.assertEqual(by_text["flared white shirt panels with dark buttons near the hem"]["primary"], "clothes/top")
+        self.assertEqual(by_text["flared white shirt panels with dark buttons near the hem"]["guess"], "phrase:white shirt")
+        self.assertEqual(by_text["side band of the shoes covers the bare upper body"]["primary"], "clothes/footwear")
+        self.assertEqual(by_text["side band of the shoes covers the bare upper body"]["guess"], "phrase:shoes")
+
+    def test_suggest_similar_evaluate_pattern_and_with_overlay(self):
+        p = pack()
+        sugg = core.suggest_similar("long hai", p, limit=3)
+        self.assertTrue(any(s["key"] == "long hair" for s in sugg), sugg)
+        self.assertEqual(core.suggest_similar("long hair", p), [])     # 이미 팩에 있는 태그는 빈 목록
+        ev = core.evaluate_guess_pattern("* hair", "body/hair", p)
+        self.assertGreaterEqual(ev["hits"], 1)
+        self.assertEqual(ev["exact"], ev["hits"])
+        ov = p.with_overlay(
+            custom_tags=[{"name": "delicate highlights", "primary": "effect/lighting", "secondary": ["style/art_style"]}],
+            extra_guess=[{"pattern": "* trim", "primary": "clothes/detail"}],
+        )
+        # 원본 팩은 오염되지 않는다
+        self.assertFalse(p.is_known("delicate highlights"))
+        self.assertTrue(ov.is_known("delicate highlights"))
+        r = core.organize("delicate highlights, red trim", ov, core.Options(guess=True))
+        by_text = {t["text"]: t for t in r.report["tokens"]}
+        self.assertEqual(by_text["delicate highlights"]["primary"], "effect/lighting")
+        self.assertEqual(by_text["red trim"]["primary"], "clothes/detail")
 
 
 class CliTests(unittest.TestCase):

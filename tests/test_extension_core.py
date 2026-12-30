@@ -59,6 +59,7 @@ HANDWRITTEN = [
     "tab\tin, nbsp in, line sep, 　ideographic　, form\x0cfeed, \x1cfs",
     "upper body, shoes, from behind, navel, nipples, sex, full body, 2girls, mirror, reference sheet",
     "holding chainsword, thick armpit hair, sparkling closed eyes, russian blue cat girl, merino sheep girl, corgi boy",
+    "flared white shirt panels with dark buttons near the hem, side band of the shoes covers the bare upper body, big shoe",
     "\r\n1girl,\r\nsmile\r\n",
     "dr. stone is here. mr. big, u.a. high, mt. fuji rises. a.i. voice, e. coli, vs. battle, ver. 2",
     "a,b;c, d|e, f:g, h::i, j :: k, ::, ::::, 1::, 1.5::",
@@ -265,6 +266,25 @@ class ParityTest(unittest.TestCase):
             self.assertEqual(self.run_js(path, toggles),
                              [core.view_toggle(pal, c["selected"], c["tag"], c["lifted"]) for c in toggles])
             self.compare_layouts(path, pack)
+            # 새 추정 보조 기능(suggest_similar, evaluate_guess_pattern, with_overlay, 차단 '!') Python↔JS 동등성
+            [js_sugg, js_eval, js_eval_block, js_ov] = self.run_js(path, [
+                {"want": "suggest", "text": "long hai"},
+                {"want": "eval_guess", "pattern": "* hair", "primary": "body/hair"},
+                {"want": "eval_guess", "pattern": "* shoes", "primary": "!"},
+                {"want": "overlay", "text": "delicate highlights, red trim, big shoes",
+                 "options": {"guess": True},
+                 "custom": [{"name": "delicate highlights", "primary": "effect/lighting", "secondary": ["style/art_style"]}],
+                 "extraGuess": [{"pattern": "* trim", "primary": "clothes/detail"}, {"pattern": "* shoes", "primary": "!"}],
+                 "extraNoHead": []},
+            ])
+            self.assertEqual(js_sugg, core.suggest_similar("long hai", pack))
+            self.assertEqual(js_eval, core.evaluate_guess_pattern("* hair", "body/hair", pack))
+            self.assertEqual(js_eval_block, core.evaluate_guess_pattern("* shoes", "!", pack))
+            ov_pack = pack.with_overlay(
+                custom_tags=[{"name": "delicate highlights", "primary": "effect/lighting", "secondary": ["style/art_style"]}],
+                extra_guess=[{"pattern": "* trim", "primary": "clothes/detail"}, {"pattern": "* shoes", "primary": "!"}],
+            )
+            self.assertEqual(list(diff(jsonable(python_result("delicate highlights, red trim, big shoes", ov_pack, {"guess": True})), js_ov)), [])
 
     def test_layout_with_identity_and_except(self):
         """실제 레이아웃에 없는 경우: 섹션이 고유 외형만 가져가거나 except 로 뺀다."""

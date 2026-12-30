@@ -605,12 +605,29 @@ class Store:
 
     # ---- 확장 DB 에 새 태그 ----
 
-    def add_extra(self, db: str, names: Sequence[str]) -> Tuple[List[str], List[str]]:
-        """이름을 확장 DB 에 미분류로 더하고 바로 저장한다(`tagorg extra add` 와 같은 규칙 — 원본 이름·원본 별칭·
-        확장 DB 에 이미 있으면 건너뜀). (더한 이름, 건너뛴 이름과 사유). 되돌리기로 지울 수 있다."""
+    def add_extra(self, db: str, names: Sequence[str],
+                  fields: Optional[Mapping[str, str]] = None) -> Tuple[List[str], List[str]]:
+        """이름을 확장 DB 에 더하고 바로 저장한다(fields 에 primary 가 있으면 검증 후 바로 reviewed 로 분류 저장).
+
+        (더한 이름, 건너뛴 이름과 사유). 되돌리기로 지울 수 있다.
+        """
         if not tagdb.EXTRA_ID.match(db):
             raise ValueError(f"DB ID 는 영문 소문자로 시작하고 소문자·숫자·밑줄만 씁니다: {db}")
-        rows, skipped, added = extra.add_names(self.extra_list(), db, names, self.source, site=self.site)
+        extra_fields: Dict[str, str] = {}
+        if fields:
+            cleaned = {k: str(v).strip() for k, v in fields.items() if str(v).strip()}
+            if cleaned.get("primary"):
+                from datetime import date as _date
+                from tools import batch
+                cats = builder.category_ids(self.config["taxonomy"])
+                errs = batch.validate_row(cleaned, cats, set(self.regions))
+                if errs:
+                    raise ValueError(", ".join(errs))
+                cleaned.setdefault("status", "reviewed")
+                cleaned.setdefault("by", f"user:{_date.today().isoformat()}")
+            extra_fields = cleaned
+        rows, skipped, added = extra.add_names(self.extra_list(), db, names, self.source,
+                                               fields=extra_fields or None, site=self.site)
         new = rows[len(rows) - added:]
         # 원본에서 사라진 overlay 행(missing_since)과 이름이 같으면 목록·되돌리기가 엉키므로 더하지 않는다
         skipped += [f"{r['name']} (원본에서 사라진 overlay 행)" for r in new if r["name"] in self.by_name]
@@ -621,6 +638,101 @@ class Store:
         self._commit_extra(db, {r["name"]: r for r in new})
         self._done([(r["name"], {}, dict(r)) for r in new])
         return [r["name"] for r in new], skipped
+
+    def save_local_guess(self, local_data: Mapping[str, Any], expected=tagdb._ANY) -> None:
+        """개인 전역 추정 규칙(local/guess.json)을 검증·저장하고 현재 config 의 guess 를 갱신한다.
+
+        expected(편집 시작 시 파일 sha256 또는 None)가 바뀌었으면 ConflictError 로 중단한다.
+        """
+        base_config = tagdb.load_config(include_local=False)
+        cats = builder.category_ids(base_config["taxonomy"])
+        from types import SimpleNamespace
+        vpack = SimpleNamespace(rules=base_config["rules"], categories=cats)
+        patterns = list(local_data.get("patterns") or ())
+        core.compile_guess_rules(patterns, vpack, "local.guess")
+        try:
+            tagdb.write_local_guess(local_data, expected=expected)
+        except tagdb.OverlayChanged:
+            raise ConflictError("local/guess.json 이 다른 곳에서 바뀌어 저장하지 않았습니다.") from None
+        self.config["guess"] = tagdb.merge_guess_config(base_config["guess"], tagdb.read_local_guess())
+
+    def import_local_dict(self, path: Path, db: str = "user", update_existing: bool = False,
+                          with_guess: bool = True) -> Dict[str, Any]:
+        """크롬 확장 내보내기 JSON/CSV 를 확장 DB 및 local/guess.json 에 병합한다.
+
+        태그와 추정 규칙 양쪽을 모두 먼저 검증한 뒤 오류가 없을 때만 디스크에 기록한다(부분 저장 방지).
+        """
+        if not tagdb.EXTRA_ID.match(db):
+            raise ValueError(f"DB ID 는 영문 소문자로 시작하고 소문자·숫자·밑줄만 씁니다: {db}")
+        tags, guess_rules, no_head = extra.read_import_file(Path(path))
+        # 1단계: 태그 검증·준비(쓰기 전)
+        added_names: List[str] = []
+        updated_names: List[str] = []
+        skipped: List[str] = []
+        replaced: Dict[str, Dict[str, str]] = {}
+        undo_entries: List[Tuple[str, Dict[str, str], Dict[str, str]]] = []
+        if tags:
+            rows, added, updated, skipped, errors = extra.import_tags(
+                tags, self.extra_list(), db, self.source, self.config,
+                site=self.site, update_existing=update_existing,
+            )
+            if errors:
+                raise ValueError("\n".join(errors[:10]))
+            by_name = {r["name"]: r for r in rows}
+            safe_added = [n for n in added if n not in self.by_name]
+            for n in added:
+                if n in self.by_name:
+                    skipped.append(f"{n} (원본에서 사라진 overlay 행)")
+            for n in safe_added:
+                replaced[n] = by_name[n]
+                undo_entries.append((n, {}, dict(by_name[n])))
+            for n in updated:
+                old = dict(self.extra_rows.get(n) or {})
+                replaced[n] = by_name[n]
+                undo_entries.append((n, old, dict(by_name[n])))
+            added_names = safe_added
+            updated_names = updated
+
+        # 2단계: 추정 규칙 병합·검증(쓰기 전)
+        merged_guess = None
+        guess_expected = tagdb._ANY
+        added_patterns = added_no_head = 0
+        guess_changed = False
+        if with_guess and (guess_rules or no_head):
+            guess_expected = tagdb.local_guess_hash()
+            before_local = tagdb.read_local_guess()
+            merged_guess, added_patterns, added_no_head, g_errs = extra.merge_local_guess(
+                before_local, guess_rules, no_head, self.config,
+            )
+            if g_errs:
+                raise ValueError("\n".join(g_errs[:10]))
+            before_norm = {
+                "patterns": list(before_local.get("patterns") or ()),
+                "no_head": list(before_local.get("no_head") or ()),
+            }
+            guess_changed = (merged_guess != before_norm)
+
+        # 3단계: 양쪽 검증 통과 후 커밋 (두 번째 파일 실패 시 첫 번째 변경을 되돌린다)
+        if replaced:
+            self._ensure_extra_unchanged(db)
+            self._commit_extra(db, replaced)
+            self._done(undo_entries)
+        if merged_guess is not None and guess_changed:
+            try:
+                self.save_local_guess(merged_guess, expected=guess_expected)
+            except Exception:
+                if replaced:
+                    try:
+                        self.undo()
+                    except Exception:
+                        pass
+                raise
+        return {
+            "added": added_names, "updated": updated_names, "skipped": skipped,
+            "added_patterns": added_patterns, "added_no_head": added_no_head,
+            "guess_changed": guess_changed,
+            "had_guess": bool(guess_rules or no_head),
+        }
 
     def _commit_extra(self, db: str, replaced: Mapping[str, Mapping[str, str]]) -> None:
         """DB 파일 하나에 바뀐 행을 반영해 저장하고(쓰기가 성공한 뒤에만) 메모리를 맞춘다.

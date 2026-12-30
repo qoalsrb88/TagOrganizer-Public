@@ -284,6 +284,73 @@ class WindowExtraTests(unittest.TestCase):
         self.win.undo()
         self.assertNotIn("rim lighting", {r["name"] for r in tagdb.read_extra(self.extra_dir)})
 
+    def test_add_extra_with_primary_and_import_local_dict(self):
+        import json
+        added, skipped = self.store.add_extra(
+            "user", ["Soft Rim Glow"],
+            fields={"primary": "effect/lighting", "secondary": "style/art_style", "note": "직접 분류"},
+        )
+        self.assertEqual((added, skipped), (["soft rim glow"], []))
+        row = self.store.extra_rows["soft rim glow"]
+        self.assertEqual((row["primary"], row["secondary"], row["status"]), ("effect/lighting", "style/art_style", "reviewed"))
+
+        bundle = self.extra_dir.parent / "local_export.json"
+        bundle.write_text(json.dumps({
+            "format": "tagorg-local-dict", "version": 1,
+            "custom_tags": [{"name": "delicate edge light", "primary": "effect/lighting", "note": "확장 내보내기"}],
+            "guess": [{"pattern": "* relief", "primary": "!"}],
+            "no_head": ["curtain"],
+        }, ensure_ascii=False), encoding="utf-8")
+        # local/guess.json 실제 경로 오염 방지: with_guess=False 로 태그 가져오기만 검증
+        summary = self.store.import_local_dict(bundle, db="user", with_guess=False)
+        self.assertEqual(summary["added"], ["delicate edge light"])
+        self.assertTrue(summary["had_guess"])
+        self.assertEqual(self.store.extra_rows["delicate edge light"]["primary"], "effect/lighting")
+
+        # 복합 가져오기 원자성: 유효 태그 + 잘못된 추정 규칙이면 user.csv 에 부분 반영되지 않아야 한다
+        bad_bundle = self.extra_dir.parent / "bad_export.json"
+        bad_bundle.write_text(json.dumps({
+            "format": "tagorg-local-dict", "version": 1,
+            "custom_tags": [{"name": "atomic check tag", "primary": "effect/lighting"}],
+            "guess": [{"pattern": "* bad", "primary": "nope/invalid"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.import_local_dict(bad_bundle, db="user", with_guess=True)
+        self.assertNotIn("atomic check tag", self.store.extra_rows)
+        self.assertNotIn("atomic check tag", {r["name"] for r in tagdb.read_extra(self.extra_dir)})
+
+    def test_replace_prompt_token_respects_boundaries_and_undo(self):
+        preview = self.win.preview_page
+        preview.input.setPlainText("very long hai, 🌟, long hai")
+        preview._replace_prompt_token("long hai", "long hair")
+        self.assertEqual(preview.input.toPlainText(), "very long hai, 🌟, long hair")
+        preview.input.undo()
+        self.assertEqual(preview.input.toPlainText(), "very long hai, 🌟, long hai")
+
+    def test_add_extra_dialog_preserves_regions_and_identity(self):
+        from gui.pages import AddExtraDialog
+        dlg = AddExtraDialog(
+            self.store, ["glittering emerald hair"], self.win,
+            initial_primary="body/hair",
+            initial_meta={"regions": ["head"], "identity": True, "rating": "g"},
+        )
+        fields = dlg.extra_fields()
+        self.assertEqual(fields["primary"], "body/hair")
+        self.assertEqual(fields["regions"], "head")
+        self.assertEqual(fields["identity"], "1")
+        self.assertEqual(fields["rating"], "g")
+        dlg.close()
+
+    def test_guess_dialog_impact_safe_without_eval_pack(self):
+        from gui.arrange_panel import GuessRulesDialog
+        from gui.arrangement import config_pack
+        vpack = config_pack(self.store.config)
+        dlg = GuessRulesDialog(self.win, vpack, [{"pattern": "* trim", "primary": "clothes/detail"}],
+                               eval_pack=None, eval_pack_getter=lambda: None)
+        dlg._test_impact()
+        self.assertIn("팩을 만드는 중", dlg.impact.text())
+        dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

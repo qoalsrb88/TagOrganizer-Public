@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFontDatabase, QGuiApplication
+from PySide6.QtGui import QColor, QCursor, QFontDatabase, QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
@@ -27,7 +28,7 @@ from tools import builder, sync, tagdb
 
 from . import jobs, ops, theme
 from .arrange_panel import ArrangementPanel
-from .store import Store
+from .store import ConflictError, Store
 
 SAMPLE = "1girl, hatsune miku, upper body, shoes, smile"
 
@@ -211,7 +212,8 @@ class PreviewPage(QWidget):
     """
 
     open_names = Signal(list)
-    add_extra_requested = Signal(list)      # 팩에 없는 토큰을 확장 DB 에 새 태그로(창이 대화상자를 띄움)
+    add_extra_requested = Signal(list)              # 팩에 없는 토큰을 확장 DB 에 새 태그로(창이 대화상자를 띄움)
+    add_extra_hinted = Signal(list, str, str, dict) # (이름 목록, 추천 primary, 힌트 문구, 추정 메타)
 
     def __init__(self, store: Store, env: ops.Env, parent=None, settings=None) -> None:
         super().__init__(parent)
@@ -285,6 +287,7 @@ class PreviewPage(QWidget):
         self.arrange = ArrangementPanel(self.store.config, self.env.arrangements_dir, self.settings,
                                         shared=self.env.shared_arrangements_dir)
         self.arrange.changed.connect(self._timer.start)
+        self.arrange.local_guess_saved.connect(self._save_local_guess)
         middle = QWidget()
         middle_layout = QVBoxLayout(middle)
         middle_layout.setContentsMargins(0, 0, 0, 0)
@@ -480,9 +483,29 @@ class PreviewPage(QWidget):
         self.status.setText("팩을 만드는 중(지금 편집 상태)…")
         jobs.run(lambda: ops.memory_pack(inputs), lambda pack: self._built(pack, rev), self._build_failed)
 
+    def _save_local_guess(self, data: dict, expected=tagdb._ANY) -> None:
+        try:
+            self.store.save_local_guess(data, expected=expected)
+        except ConflictError as e:
+            QMessageBox.warning(self, "다른 곳에서 바뀜",
+                                f"{e}\n\n추정 규칙 창을 다시 열어 최신 내용을 확인한 뒤 저장해 주세요.")
+            return
+        except (OSError, ValueError) as e:
+            self.status.setText(theme.span(f"개인 전역 규칙 저장 실패: {html.escape(str(e))}", "danger"))
+            return
+        self.refresh_config()
+
+    def refresh_config(self) -> None:
+        """local/guess.json 변경 후 배열 패널과 미리보기 팩을 다시 맞춘다."""
+        self.arrange.reload_config(self.store.config)
+        self.store.revision += 1
+        self.mark_stale()
+        self.ensure_pack()
+
     def _built(self, pack: core.TagPack, rev: int) -> None:
         self.building = False
         self.pack, self.pack_rev = pack, rev
+        self.arrange.set_eval_pack(pack)
         self.run()
         if rev != self.store.revision and self.isVisible():
             self.ensure_pack()                  # 만드는 사이 또 고쳤다
@@ -588,6 +611,10 @@ class PreviewPage(QWidget):
         for key, label in (("removed", "뺌"), ("flagged", "표시"), ("guess", "추정"), ("injected", "덮어씀")):
             if row.get(key):
                 parts.append(f"{label}: {html.escape(str(row[key]))}")
+        if row["kind"] == "unknown" and not row.get("guess") and self.pack is not None:
+            sugg = core.suggest_similar(row["text"], self.pack, limit=2)
+            if sugg:
+                parts.append("혹시: " + html.escape(", ".join(s["key"] for s in sugg)))
         QToolTip.showText(QCursor.pos(), "<br>".join(parts), self.rich)
 
     def _chunk_labels(self) -> dict:
@@ -630,7 +657,12 @@ class PreviewPage(QWidget):
             if r.get("alias_of"):
                 note.append(f"별칭 {r['alias_of']} → {r.get('key', '')}")
             if r["kind"] == "unknown":
-                note.append(f"팩에 없는 토큰 — 추정 {r['guess']}" if r.get("guess") else "팩에 없는 토큰")
+                if r.get("guess"):
+                    note.append(f"팩에 없는 토큰 — 추정 {r['guess']}")
+                else:
+                    sugg = core.suggest_similar(r["text"], self.pack, limit=2) if self.pack is not None else []
+                    hint = f" (혹시: {', '.join(s['key'] for s in sugg)})" if sugg else ""
+                    note.append("팩에 없는 토큰" + hint)
             elif r["kind"] == "comment":
                 note.append("주석" if r.get("removed") else "주석 — 구간 맨 위에 남김")
             elif r["kind"] == "natural":
@@ -707,10 +739,83 @@ class PreviewPage(QWidget):
         add.addAction("새 커스텀 청크…", lambda: self.arrange.new_custom(texts))
         unknown = self.selected_unknown()
         if unknown:
+            prim, hint, meta = self._guess_hint_for(unknown)
             menu.addAction(f"확장 DB 에 새 태그로 더하기 ({len(unknown)}개)…",
-                           lambda: self.add_extra_requested.emit(unknown))
+                           lambda u=unknown, p=prim, h=hint, m=meta: self.add_extra_hinted.emit(u, p, h, m))
+            if len(unknown) == 1:
+                tok = unknown[0]
+                row = next((r for r in self._rows if r["text"] == tok and r["kind"] == "unknown"), None)
+                menu.addAction("추정 규칙 만들기…",
+                               lambda t=tok, r=row:
+                               self.arrange.suggest_guess_rule_for(
+                                   t, r["primary"] if r and r.get("guess") else "",
+                                   meta=self._guess_meta_for(r)))
+                if row and row.get("guess"):
+                    menu.addAction("이 토큰 추정 차단 (=> !)", lambda t=tok: self.arrange.block_guess_token(t))
+                if row and not row.get("guess") and self.pack is not None:
+                    sugg = core.suggest_similar(tok, self.pack, limit=3)
+                    if sugg:
+                        fix_menu = menu.addMenu("오타·유사 태그로 교체")
+                        for s in sugg:
+                            fix_menu.addAction(f"{s['key']}  ({s['primary']})",
+                                               lambda old=tok, new=s["display"]: self._replace_prompt_token(old, new))
         menu.addAction("토큰 복사", lambda: QGuiApplication.clipboard().setText(", ".join(texts)))
         menu.exec(self.tokens.viewport().mapToGlobal(pos))
+
+    def _guess_hint_for(self, names: Sequence[str]) -> Tuple[str, str, dict]:
+        """선택한 unknown 토큰 중 추정된 분류와 부위·고유 외형 메타가 있으면 초기값으로 만든다."""
+        guessed = [r for r in self._rows if r["text"] in names and r["kind"] == "unknown" and r.get("guess")]
+        if not guessed:
+            return "", "", {}
+        prim = guessed[0]["primary"]
+        if prim in core.SYSTEM_CATEGORIES:
+            return "", "", {}
+        meta = self._guess_meta_for(guessed[0])
+        return prim, f"현재 추정({guessed[0]['guess']})을 기본 분류로 제안했습니다. 필요하면 바꾸세요.", meta
+
+    def _guess_meta_for(self, row: Optional[dict]) -> dict:
+        """추정된 토큰의 부위·고유 외형·등급을 팩에서 찾아 규칙 초안에 이어받게 한다."""
+        if not row or not row.get("guess") or self.pack is None:
+            return {}
+        why = str(row["guess"])
+        if why.startswith("pattern:"):
+            pat = why[len("pattern:"):]
+            for r in (self.arrange.model.guess or []) + list(self.pack.guess.get("rules") or self.pack.guess.get("patterns") or ()):
+                if str(r.get("pattern", "")).strip() == pat:
+                    return {
+                        "regions": list(core._str_list(r.get("regions"))),
+                        "identity": bool(r.get("identity")),
+                        "rating": str(r.get("rating", "") or row.get("rating", "")),
+                    }
+        elif why.startswith(("head:", "phrase:", "species:")):
+            ref = self.pack.get(why.split(":", 1)[1])
+            if ref is not None:
+                return {"regions": list(ref.regions), "identity": ref.identity, "rating": ref.rating or row.get("rating", "")}
+        elif why.startswith("animal:"):
+            return {"regions": [], "identity": True, "rating": row.get("rating", "")}
+        return {"rating": row.get("rating", "")}
+
+    def _replace_prompt_token(self, old: str, new: str) -> None:
+        """입력 프롬프트에서 선택한 독립 오타 토큰만 정확히 교체한다(UTF-16 위치 변환 + QTextCursor Ctrl+Z 보존)."""
+        text = self.input.toPlainText()
+        # 앞쪽은 구분자(시작·쉼표·줄바꿈·가중치 '::'·여는 괄호) + 선택 공백만 허용(다른 토큰 꼬리 'very long hai' 보호)
+        pattern = re.compile(
+            r"(?:^|(?<=,)|(?<=\n)|(?<=::)|(?<=[\(\[\{]))[ \t]*"
+            r"(" + re.escape(old) + r")"
+            r"(?=[ \t]*(?:$|,|\n|::|:[\s+-]?\d|[\)\]\}]))"
+        )
+        m = pattern.search(text)
+        if m is None:
+            return
+        start_u16 = len(text[:m.start(1)].encode("utf-16-le")) // 2
+        end_u16 = len(text[:m.end(1)].encode("utf-16-le")) // 2
+        dialect = (self.report or {}).get("dialect", {}).get("input", "comfyui")
+        formatted = new if dialect == "nai" else new.replace("(", "\\(").replace(")", "\\)")
+        cursor = self.input.textCursor()
+        cursor.setPosition(start_u16)
+        cursor.setPosition(end_u16, QTextCursor.KeepAnchor)
+        cursor.insertText(formatted)
+        self.input.setTextCursor(cursor)
 
     def selected_unknown(self) -> List[str]:
         """고른 토큰 중 팩에 없는 것(추정한 것 포함)의 글자 — 확장 DB 에 더할 후보."""

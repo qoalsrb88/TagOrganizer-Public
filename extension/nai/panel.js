@@ -1,12 +1,12 @@
 // NovelAI 미리보기 패널(확장 iframe). 입력창 글은 콘텐츠 스크립트(nai/content.js)가 포트로 보내고, 정렬은 여기서 한다.
 // 페이지는 이 iframe 안을 볼 수 없다. 패널을 닫으면 프레임째 사라져 팩이 차지한 메모리도 돌아간다.
 
-import { ArrangementEditor, el, field, openDialog, textInput } from "../editor/editor.js";
+import { ArrangementEditor, el, field, openDialog, textArea, textInput } from "../editor/editor.js";
 import { glyph } from "../editor/glyphs.js";
-import { Model, gazeToggle, poseToggle, splitItems, viewToggle } from "../editor/model.js";
+import { Model, formatGuessRule, gazeToggle, parseGuessRules, poseToggle, splitItems, viewToggle } from "../editor/model.js";
 import { QuickStage, stageCovers } from "../editor/stage.js";
-import { arrangementFromLayout, organize, palette, warningText } from "../engine/core.js";
-import { listPresets, loadBoxSettings, loadImported, loadMasters, loadMasterOverrides, loadPack, loadSettings, putImported, saveBoxSetting, saveMasters } from "../engine/store.js";
+import { arrangementFromLayout, compileGuessRules, evaluateGuessPattern, normalizeKey, organize, palette, suggestSimilar, warningText } from "../engine/core.js";
+import { LOCAL_DICT_KEY, formatLocalDictCsv, formatLocalDictJson, listPresets, loadBasePack, loadBoxSettings, loadImported, loadLocalDict, loadMasters, loadMasterOverrides, loadSettings, putImported, saveBoxSetting, saveLocalDict, saveMasters } from "../engine/store.js";
 import { boxGroup, boxSettings, fieldText, masterDrift, masterOverrides, masterWouldOverwrite, optionsFor, sameLines, sourceText, tidyMasters } from "../engine/text.js";
 
 const HOSTNAME = "novelai.net";
@@ -31,6 +31,8 @@ const FALLBACK_COLOR = "#7a7c99";
 
 const $ = (id) => document.getElementById(id);
 
+let basePack = null;
+let localDict = { custom_tags: [], guess: [], no_head: [] };
 let pack = null;
 let quick = { framing: [], view: [], gaze: [], pose: [] };
 let chipPalette = { quick, gaze_conflicts: {}, pose_conflicts: {}, view_conflicts: {}, view_lift: [], gaze_grid: [], pose_groups: [] };
@@ -383,8 +385,338 @@ function tokenChip(token, chunk) {
     chip.classList.add("warned");
     notes.push(warningText(token.warning));
   }
+  if (token.kind === "unknown") {
+    chip.classList.add("unknown");
+    if (!token.guess && pack) {
+      const sugg = suggestSimilar(token.text, pack, 2);
+      if (sugg.length) notes.push(`혹시: ${sugg.map((s) => s.key).join(", ")}`);
+    }
+    notes.push("클릭/우클릭: 내 사전 등록·추정 교정");
+    const open = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openQuickTokenDialog(token);
+    };
+    chip.addEventListener("click", open);
+    chip.addEventListener("contextmenu", open);
+  }
   chip.title = notes.join("\n");
   return chip;
+}
+
+// ─── 로컬 커스텀 사전(즉석 등록·추정 규칙·내보내기) ────────────────────
+
+function rebuildOverlayPack() {
+  if (!basePack) return;
+  if (localDict.custom_tags.length || localDict.guess.length || localDict.no_head.length) {
+    pack = basePack.withOverlay(localDict.custom_tags, localDict.guess, localDict.no_head);
+  } else {
+    pack = basePack;
+  }
+  const n = localDict.custom_tags.length + localDict.guess.length + localDict.no_head.length;
+  $("dict_btn").textContent = n ? `내 사전 (${n})` : "내 사전";
+}
+
+function categoryOptions() {
+  const out = [];
+  for (const cat of pack?.taxonomy?.categories ?? []) {
+    const label = cat.label || cat.id;
+    out.push([cat.id, `${cat.id} — ${label}`]);
+    for (const sub of cat.subs ?? []) {
+      out.push([`${cat.id}/${sub.id}`, `${cat.id}/${sub.id} — ${label}/${sub.label || sub.id}`]);
+    }
+  }
+  return out;
+}
+
+function categorySelect(initial = "", includeBlock = false) {
+  const sel = document.createElement("select");
+  if (includeBlock) sel.add(new Option("! — 추정 차단 (unknown 유지)", "!"));
+  for (const [val, label] of categoryOptions()) sel.add(new Option(label, val));
+  if (initial) sel.value = initial;
+  return sel;
+}
+
+function downloadText(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function guessMetaFor(token) {
+  if (!token?.guess || !pack) return { regions: [], identity: false, rating: token?.rating || "" };
+  const why = String(token.guess);
+  if (why.startsWith("pattern:")) {
+    const pat = why.slice("pattern:".length);
+    let arrGuess = [];
+    try {
+      const opts = currentOptions(activeBox());
+      if (opts?.arrangement) {
+        const arr = typeof opts.arrangement === "string" ? JSON.parse(opts.arrangement) : opts.arrangement;
+        arrGuess = Array.isArray(arr?.guess) ? arr.guess : [];
+      }
+    } catch { /* ignore */ }
+    const all = [...arrGuess, ...(pack.guess?.rules || pack.guess?.patterns || [])];
+    const hit = all.find((r) => String(r.pattern || "").trim() === pat);
+    if (hit) {
+      return {
+        regions: Array.isArray(hit.regions) ? hit.regions : [],
+        identity: Boolean(hit.identity),
+        rating: hit.rating || token.rating || "",
+      };
+    }
+  } else if (why.startsWith("head:") || why.startsWith("phrase:") || why.startsWith("species:")) {
+    const refKey = why.slice(why.indexOf(":") + 1);
+    const info = pack.get(refKey);
+    if (info) return { regions: [...(info.regions || [])], identity: Boolean(info.identity), rating: info.rating || token.rating || "" };
+  } else if (why.startsWith("animal:")) {
+    return { regions: [], identity: true, rating: token.rating || "" };
+  }
+  return { regions: [], identity: false, rating: token.rating || "" };
+}
+
+function openQuickTokenDialog(token) {
+  if (!pack || !basePack) return;
+  const raw = String(token.text || "").trim();
+  const norm = normalizeKey(raw, pack.kaomoji);
+  const words = norm.split(" ").filter(Boolean);
+  const defaultPat = words.length >= 2 ? `* ${words.at(-1)}` : norm;
+  const initPrim = token.guess && token.primary && token.primary !== "unknown" ? token.primary : "style/art_style";
+  const meta = guessMetaFor(token);
+  const sugg = !token.guess ? suggestSimilar(raw, pack, 3) : [];
+  let mode = "tag";
+
+  openDialog(
+    `내 사전 — ${raw}`,
+    (panel) => {
+      if (sugg.length) {
+        const hint = el("div", "bmk-to-note", `오타 참고 — 혹시: ${sugg.map((s) => `${s.key} (${s.primary})`).join(", ")}`);
+        panel.append(hint);
+      }
+      const tabs = el("div", "bmk-dict-tabs");
+      const btnTag = el("button", "bmk-to-btn", "커스텀 태그 등록");
+      const btnRule = el("button", "bmk-to-btn", "전역 추정 규칙");
+      const btnBlock = el("button", "bmk-to-btn", "추정 차단 (!)");
+      for (const b of [btnTag, btnRule, btnBlock]) b.type = "button";
+      tabs.append(btnTag, btnRule, btnBlock);
+      panel.append(tabs);
+
+      const tagBox = el("div");
+      const nameIn = field(tagBox, "태그 이름", textInput(norm));
+      const catSel = field(tagBox, "분류 (primary)", categorySelect(initPrim, false));
+      const secIn = field(tagBox, "보조 분류 (선택, | 구분)", textInput("", "예: style/art_style"));
+      const regIn = field(tagBox, "부위 (선택, 공백·| 구분)", textInput(meta.regions.join(" "), "예: head, eyes"));
+      const idLabel = el("label", "check");
+      const idBox = document.createElement("input");
+      idBox.type = "checkbox";
+      idBox.checked = meta.identity;
+      idLabel.append(idBox, " 고유 외형 (identity — 캐릭터 교체 시 제외)");
+      tagBox.append(idLabel);
+      const noteIn = field(tagBox, "메모 (선택)", textInput("", "예: 섬세한 하이라이트"));
+
+      const ruleBox = el("div");
+      const patIn = field(ruleBox, "패턴 (* 와일드카드, re: 정규식)", textInput(defaultPat));
+      const ruleCat = field(ruleBox, "분류 (차단은 '!')", categorySelect(initPrim, true));
+      const ruleReg = field(ruleBox, "부위 (선택, 공백 구분)", textInput(meta.regions.join(" "), "예: head"));
+      const ruleIdLabel = el("label", "check");
+      const ruleIdBox = document.createElement("input");
+      ruleIdBox.type = "checkbox";
+      ruleIdBox.checked = meta.identity;
+      ruleIdLabel.append(ruleIdBox, " 고유 외형 (identity)");
+      ruleBox.append(ruleIdLabel);
+      const testBtn = el("button", "bmk-to-btn", "패턴 영향도 시험");
+      testBtn.type = "button";
+      const testOut = el("div", "bmk-to-note");
+      testBtn.addEventListener("click", () => {
+        try {
+          const ev = evaluateGuessPattern(patIn.value, ruleCat.value, basePack, 4);
+          if (ev.block) testOut.textContent = `차단 패턴: 기존 태그 ${ev.hits}개 매칭`;
+          else if (!ev.hits) testOut.textContent = "기존 팩 충돌 없음 (신규 표현)";
+          else {
+            const pct = Math.round((ev.exact / ev.hits) * 100);
+            const cf = ev.conflicts.slice(0, 2).map((c) => `${c.key}(${c.primary})`).join(", ");
+            testOut.textContent = `기존 ${ev.hits}개 중 정확 ${pct}%${cf ? ` · 충돌: ${cf}` : ""}`;
+          }
+        } catch (e) {
+          testOut.textContent = `오류: ${e.message}`;
+        }
+      });
+      ruleBox.append(testBtn, testOut);
+
+      const blockBox = el("div");
+      const blockPat = field(blockBox, "추정 차단할 토큰/패턴 (unknown 으로 유지)", textInput(norm));
+
+      const setMode = (next) => {
+        mode = next;
+        btnTag.setAttribute("aria-pressed", String(next === "tag"));
+        btnRule.setAttribute("aria-pressed", String(next === "rule"));
+        btnBlock.setAttribute("aria-pressed", String(next === "block"));
+        tagBox.hidden = next !== "tag";
+        ruleBox.hidden = next !== "rule";
+        blockBox.hidden = next !== "block";
+      };
+      btnTag.addEventListener("click", () => setMode("tag"));
+      btnRule.addEventListener("click", () => setMode("rule"));
+      btnBlock.addEventListener("click", () => setMode("block"));
+      setMode("tag");
+      panel.append(tagBox, ruleBox, blockBox);
+
+      return () => ({
+        mode,
+        name: nameIn.value.trim(),
+        primary: catSel.value,
+        secondary: secIn.value.split(/[|,]/).map((s) => s.trim()).filter(Boolean),
+        regions: regIn.value.split(/[\s|,]+/).map((s) => s.trim()).filter(Boolean),
+        identity: idBox.checked,
+        rating: meta.rating,
+        note: noteIn.value.trim(),
+        pattern: patIn.value.trim(),
+        rulePrimary: ruleCat.value,
+        ruleRegions: ruleReg.value.split(/[\s|,]+/).map((s) => s.trim()).filter(Boolean),
+        ruleIdentity: ruleIdBox.checked,
+        blockPattern: blockPat.value.trim(),
+      });
+    },
+    async (v) => {
+      const next = {
+        custom_tags: [...localDict.custom_tags],
+        guess: [...localDict.guess],
+        no_head: [...localDict.no_head],
+      };
+      if (v.mode === "tag") {
+        const key = normalizeKey(v.name, pack.kaomoji);
+        if (!key) return "태그 이름을 적으세요.";
+        next.custom_tags = next.custom_tags.filter((t) => normalizeKey(t.name, pack.kaomoji) !== key);
+        const item = { name: key, primary: v.primary, secondary: v.secondary, note: v.note };
+        if (v.regions.length) item.regions = v.regions;
+        if (v.identity) item.identity = true;
+        if (v.rating) item.rating = v.rating;
+        next.custom_tags.push(item);
+      } else if (v.mode === "rule") {
+        const rule = { pattern: v.pattern, primary: v.rulePrimary };
+        if (v.rulePrimary !== "!") {
+          if (v.ruleRegions.length) rule.regions = v.ruleRegions;
+          if (v.ruleIdentity) rule.identity = true;
+          if (v.rating) rule.rating = v.rating;
+        }
+        compileGuessRules([rule], basePack);
+        const pk = normalizeKey(v.pattern);
+        next.guess = next.guess.filter((r) => normalizeKey(r.pattern) !== pk);
+        next.guess.unshift(rule);
+      } else {
+        compileGuessRules([{ pattern: v.blockPattern, primary: "!" }], basePack);
+        const pk = normalizeKey(v.blockPattern);
+        next.guess = next.guess.filter((r) => normalizeKey(r.pattern) !== pk);
+        next.guess.unshift({ pattern: v.blockPattern, primary: "!" });
+      }
+      localDict = await saveLocalDict(next);
+      rebuildOverlayPack();
+      render();
+      if (editing && editor) editor.refresh();
+      setNotice("내 사전에 반영했습니다(재빌드 없이 즉시 적용).");
+      return null;
+    },
+    "저장",
+  );
+}
+
+function openLocalDictDialog() {
+  if (!basePack) return;
+  let workingTags = localDict.custom_tags.map((t) => ({ ...t }));
+  openDialog(
+    "내 사전 (로컬 커스텀 태그·전역 추정 규칙)",
+    (panel) => {
+      const list = el("div", "bmk-dict-list");
+      const drawList = () => {
+        if (!workingTags.length) {
+          list.replaceChildren(el("div", "bmk-to-note", "등록된 로컬 커스텀 태그가 없습니다. 미리보기의 빨강/기울임 칩을 눌러 추가하세요."));
+          return;
+        }
+        const nodes = workingTags.map((t, idx) => {
+          const row = el("div", "bmk-dict-row");
+          row.append(el("span", "name", t.name), el("span", "cat", t.primary));
+          if (basePack.isKnown(normalizeKey(t.name, basePack.kaomoji))) {
+            row.append(el("span", "badge", "정본 편입됨"));
+          }
+          row.append(el("span", "spacer"));
+          const del = el("button", "bmk-to-btn", "삭제");
+          del.type = "button";
+          del.addEventListener("click", () => {
+            workingTags.splice(idx, 1);
+            drawList();
+          });
+          row.append(del);
+          return row;
+        });
+        list.replaceChildren(...nodes);
+      };
+      drawList();
+      panel.append(el("div", "bmk-to-note", "로컬 커스텀 태그 (팩 재빌드 전까지 즉시 오버레이 적용)"), list);
+
+      const rulesArea = field(panel, "전역 개인 추정 규칙 (한 줄에 `패턴 => 분류` 또는 `패턴 => !`)",
+        textArea(localDict.guess.map(formatGuessRule).join("\n"), "* costume design => clothes\n* relief => !", 5));
+      const noHeadIn = field(panel, "제외 끝말 (no_head, 쉼표 구분)",
+        textInput(localDict.no_head.join(", "), "예: curtain, gold"));
+
+      const actions = el("div", "bmk-dict-actions");
+      const pruneBtn = el("button", "bmk-to-btn", "정본 편입 항목 정리");
+      const expJson = el("button", "bmk-to-btn", "JSON 내보내기");
+      const expCsv = el("button", "bmk-to-btn", "CSV 내보내기");
+      const copyJson = el("button", "bmk-to-btn", "JSON 복사");
+      for (const b of [pruneBtn, expJson, expCsv, copyJson]) b.type = "button";
+      const currentSnap = () => ({
+        custom_tags: workingTags,
+        guess: parseGuessRules(rulesArea.value),
+        no_head: noHeadIn.value.split(",").map((x) => x.trim()).filter(Boolean),
+      });
+      pruneBtn.addEventListener("click", () => {
+        const before = workingTags.length;
+        workingTags = workingTags.filter((t) => !basePack.isKnown(normalizeKey(t.name, basePack.kaomoji)));
+        drawList();
+        setNotice(`정본 팩에 이미 있는 ${before - workingTags.length}개를 목록에서 비웠습니다.`);
+      });
+      expJson.addEventListener("click", () => {
+        try {
+          downloadText("tagorg-local-dict.json", formatLocalDictJson(currentSnap()), "application/json");
+          setNotice("JSON 내보내기 완료 — GUI(파일→가져오기) 또는 `tagorg.py extra import`로 병합하세요.");
+        } catch (e) { setNotice(e.message, true); }
+      });
+      expCsv.addEventListener("click", () => {
+        downloadText("tagorg-user-tags.csv", formatLocalDictCsv({ custom_tags: workingTags }), "text/csv;charset=utf-8");
+        setNotice("CSV 내보내기 완료.");
+      });
+      copyJson.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(formatLocalDictJson(currentSnap()));
+          setNotice("JSON 을 클립보드에 복사했습니다.");
+        } catch (e) { setNotice(e.message, true); }
+      });
+      actions.append(pruneBtn, expJson, expCsv, copyJson);
+      panel.append(actions);
+
+      return () => ({
+        custom_tags: workingTags,
+        rulesText: rulesArea.value,
+        noHeadText: noHeadIn.value,
+      });
+    },
+    async (v) => {
+      const rules = parseGuessRules(v.rulesText);
+      compileGuessRules(rules, basePack);
+      const no_head = v.noHeadText.split(",").map((x) => x.trim()).filter(Boolean);
+      localDict = await saveLocalDict({ custom_tags: v.custom_tags, guess: rules, no_head });
+      rebuildOverlayPack();
+      render();
+      if (editing && editor) editor.refresh();
+      setNotice("내 사전을 저장했습니다.");
+      return null;
+    },
+    "저장",
+  );
 }
 
 function renderChips(report) {
@@ -785,7 +1117,11 @@ function editorHost() {
     },
     previewNote: () => (activeBox() ? "" : "보이는 입력창이 없습니다"),
     saveSplit: (value) => chrome.storage.local.set({ [SPLIT_KEY]: value }),
-    guessDefaults: () => pack.guess?.patterns ?? [],
+    guessDefaults: () => pack.guess?.rules ?? pack.guess?.patterns ?? [],
+    suggestSimilar: (text) => (pack ? suggestSimilar(text, pack, 2) : []),
+    evaluateGuess: (pattern, primary) => evaluateGuessPattern(pattern, primary, basePack || pack, 4),
+    guessMeta: (token) => guessMetaFor(token),
+    onQuickCustom: (token) => openQuickTokenDialog(token),
   };
 }
 
@@ -869,6 +1205,7 @@ $("preset").addEventListener("change", () => {
   else changeBoxSetting({ preset: id });
 });
 $("edit_toggle").addEventListener("click", () => setEditing(!editing));
+$("dict_btn").addEventListener("click", openLocalDictDialog);
 $("stage_toggle").addEventListener("click", () => setStage(!stageOn));
 $("rules").addEventListener("change", () => changeBoxSetting({ rules: $("rules").value }));
 $("guess").addEventListener("change", () => changeBoxSetting({ guess: $("guess").checked }));
@@ -939,7 +1276,11 @@ chrome.storage.onChanged.addListener(async (changes) => {
     const pending = Object.fromEntries([...dirtyMasters].map((id) => [id, masters[id]]));
     masters = { ...tidyMasters(changes.nai_masters.newValue || {}), ...pending };
   }
-  if (!changes.settings && !changes.nai_boxes && !changes.imported_arrangements && !changes.nai_masters) return;
+  if (changes[LOCAL_DICT_KEY]) {
+    localDict = await loadLocalDict();
+    rebuildOverlayPack();
+  }
+  if (!changes.settings && !changes.nai_boxes && !changes.imported_arrangements && !changes.nai_masters && !changes[LOCAL_DICT_KEY]) return;
   if (changes.settings) settings = await loadSettings();
   if (changes.nai_boxes) stored = await loadBoxSettings();
   if (changes.imported_arrangements) {
@@ -950,10 +1291,11 @@ chrome.storage.onChanged.addListener(async (changes) => {
 });
 
 try {
-  [settings, stored, presets, masters] = await Promise.all([loadSettings(), loadBoxSettings(), listPresets(), loadMasters()]);
+  [settings, stored, presets, masters, localDict] = await Promise.all([loadSettings(), loadBoxSettings(), listPresets(), loadMasters(), loadLocalDict()]);
   Object.assign(overrides, await loadMasterOverrides(masters));
   fillPresets();
-  pack = await loadPack();
+  basePack = await loadBasePack();
+  rebuildOverlayPack();
   chipPalette = palette(pack);
   ({ quick } = chipPalette);
   const covers = stageCovers(chipPalette);

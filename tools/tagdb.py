@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
+LOCAL_DIR = ROOT / "local"
+LOCAL_GUESS = LOCAL_DIR / "guess.json"
 SOURCE_DIR = DATA / "source"
 MANIFEST = SOURCE_DIR / "sources.json"
 OVERLAY = DATA / "overlay" / "tags.csv"
@@ -343,13 +345,57 @@ def load_json(name: str) -> Dict:
     return json.loads((DATA / name).read_text(encoding="utf-8"))
 
 
-def load_config() -> Dict[str, Dict]:
+def read_local_guess(path: Path = LOCAL_GUESS) -> Dict:
+    """개인 전역 추정 규칙(local/guess.json, git 제외). 없으면 빈 dict."""
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} 는 JSON 객체여야 합니다.")
+    return {k: v for k, v in data.items() if k in ("patterns", "no_head")}
+
+
+def local_guess_hash(path: Path = LOCAL_GUESS) -> Optional[str]:
+    """개인 전역 추정 규칙 파일의 sha256. 파일이 없으면 None."""
+    return sha256_file(path) if path.is_file() else None
+
+
+def write_local_guess(data: Mapping, path: Path = LOCAL_GUESS, expected=_ANY) -> str:
+    """개인 전역 추정 규칙(local/guess.json)을 원자적으로 저장한다. expected 와 다르면 OverlayChanged."""
+    payload: Dict[str, Any] = {"version": 1}
+    patterns = list(data.get("patterns") or ())
+    no_head = [str(x).strip() for x in (data.get("no_head") or ()) if str(x).strip()]
+    if patterns:
+        payload["patterns"] = patterns
+    if no_head:
+        payload["no_head"] = list(dict.fromkeys(no_head))
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return _replace_file(path, raw, expected)
+
+
+def merge_guess_config(base: Mapping, local: Mapping) -> Dict:
+    """공용 기본(data/guess.json) 앞에 개인 전역(local/guess.json) 규칙을 합친다."""
+    out = dict(base)
+    loc_patterns = list(local.get("patterns") or ())
+    if loc_patterns:
+        out["patterns"] = loc_patterns + list(base.get("patterns") or ())
+    loc_nh = [str(x).strip() for x in (local.get("no_head") or ()) if str(x).strip()]
+    base_nh = [str(x).strip() for x in (base.get("no_head") or ()) if str(x).strip()]
+    if loc_nh or base_nh:
+        out["no_head"] = list(dict.fromkeys([*loc_nh, *base_nh]))
+    return out
+
+
+def load_config(include_local: bool = True) -> Dict[str, Dict]:
+    base_guess = {k: v for k, v in load_json("guess.json").items()
+                  if k in ("head_categories", "no_head", "species", "patterns")}
+    guess = merge_guess_config(base_guess, read_local_guess()) if include_local else base_guess
     return {
         "taxonomy": load_json("taxonomy.json"),
         "rules": load_json("rules.json"),
         "layouts": load_json("layouts.json")["layouts"],
         "presets": load_json("presets.json")["presets"],
-        "guess": {k: v for k, v in load_json("guess.json").items() if k in ("head_categories", "species", "patterns")},
+        "guess": guess,
     }
 
 

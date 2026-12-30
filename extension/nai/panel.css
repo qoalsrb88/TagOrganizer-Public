@@ -180,6 +180,18 @@ main { flex: 1; min-height: 0; padding: 8px 10px; overflow: auto; }
 .token.warned { border-color: var(--warn); }
 .token.guess { font-style: italic; }
 .token.injected { font-weight: 700; }
+.token.unknown { cursor: pointer; border-style: dashed; }
+.token.unknown:hover { outline: 1px solid var(--accent); }
+
+.bmk-dict-tabs { display: flex; gap: 4px; margin-bottom: 6px; }
+.bmk-dict-tabs button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.bmk-dict-list { max-height: 180px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; display: flex; flex-direction: column; gap: 4px; }
+.bmk-dict-row { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.bmk-dict-row .name { font-weight: 600; overflow-wrap: anywhere; }
+.bmk-dict-row .cat { color: var(--muted); }
+.bmk-dict-row .badge { font-size: 11px; padding: 0 5px; border-radius: 4px; background: color-mix(in srgb, var(--warn) 25%, var(--bg)); color: var(--warn); }
+.bmk-dict-row .spacer { flex: 1; }
+.bmk-dict-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 
 .break { margin: 8px 0; color: var(--muted); font-size: 11px; border-top: 1px dashed var(--line-strong); }
 

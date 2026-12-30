@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence
 
 from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QPlainTextEdit, QPushButton, QTableView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -255,11 +255,15 @@ class TagListPage(QWidget):
 
 
 class AddExtraDialog(QDialog):
-    """확장 DB 에 새 태그 — 이름만 넣고(원본·확장 DB 에 이미 있으면 건너뜀), 분류는 더한 뒤 편집 패널에서."""
+    """확장 DB 에 새 태그 — 이름만 넣거나 분류·부위·고유 외형·별칭·메모까지 한 번에 지정할 수 있다."""
 
-    def __init__(self, store: Store, names: Sequence[str] = (), parent=None) -> None:
+    def __init__(self, store: Store, names: Sequence[str] = (), parent=None,
+                 initial_primary: str = "", hint_text: str = "",
+                 initial_meta: Optional[Mapping[str, Any]] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("확장 DB 에 새 태그")
+        meta = dict(initial_meta or {})
+        self._initial_rating = str(meta.get("rating", "") or "")
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self.db_combo = QComboBox(editable=True)
@@ -269,10 +273,52 @@ class AddExtraDialog(QDialog):
         self.db_combo.setToolTip("data/extra/<DB>.csv. 새 이름을 적으면 새 DB 파일을 만듭니다(영문 소문자·숫자·밑줄)")
         self.names_edit = QPlainTextEdit("\n".join(names))
         self.names_edit.setPlaceholderText("한 줄에 하나(쉼표로 나눠도 됨). 공백·밑줄·대문자는 그대로 적어도 됩니다.")
-        self.names_edit.setMinimumSize(420, 160)
+        self.names_edit.setMinimumSize(440, 110)
         form.addRow("DB", self.db_combo)
         form.addRow("이름", self.names_edit)
+
+        self.primary_combo = QComboBox(editable=True)
+        self.primary_combo.addItem("(나중에 분류)", "")
+        for cat in store.config["taxonomy"]["categories"]:
+            cid, clabel = cat["id"], cat.get("label", cat["id"])
+            self.primary_combo.addItem(f"{cid} — {clabel}", cid)
+            for sub in cat.get("subs", ()):
+                sid = f"{cid}/{sub['id']}"
+                self.primary_combo.addItem(f"{sid} — {clabel}/{sub.get('label', sub['id'])}", sid)
+        if initial_primary:
+            idx = self.primary_combo.findData(initial_primary)
+            if idx >= 0:
+                self.primary_combo.setCurrentIndex(idx)
+            else:
+                self.primary_combo.setCurrentText(initial_primary)
+        self.primary_combo.setToolTip("비워 두면 미분류로 더해지고, 고르면 바로 분류·저장까지 한 번에 끝납니다.")
+        form.addRow("분류 (선택)", self.primary_combo)
+
+        self.secondary_edit = QLineEdit()
+        self.secondary_edit.setPlaceholderText("예: style/art_style (여러 개는 | 로 구분)")
+        form.addRow("보조 분류", self.secondary_edit)
+
+        self.regions_edit = QLineEdit("|".join(meta.get("regions") or ()))
+        self.regions_edit.setPlaceholderText("예: head | eyes (구도 규칙용 신체 부위)")
+        form.addRow("부위 (선택)", self.regions_edit)
+
+        self.identity_box = QCheckBox("캐릭터 고유 외형 (identity — 캐릭터 교체 프리셋에서 제외)")
+        self.identity_box.setChecked(bool(meta.get("identity")))
+        form.addRow("", self.identity_box)
+
+        self.aliases_edit = QLineEdit()
+        self.aliases_edit.setPlaceholderText("예: 별칭1 | 별칭2 (단일 태그 추가 시 권장)")
+        form.addRow("별칭", self.aliases_edit)
+
+        self.note_edit = QLineEdit()
+        self.note_edit.setPlaceholderText("선택 메모 (예: 섬세한 하이라이트 · specular highlights 선례)")
+        form.addRow("메모", self.note_edit)
         layout.addLayout(form)
+
+        if hint_text:
+            h = theme.caption(hint_text, "muted")
+            h.setWordWrap(True)
+            layout.addWidget(h)
         hint = theme.caption("이름은 소문자·공백으로 저장합니다(Cinematic_Lighting → cinematic lighting). 원본 태그·별칭이나 "
                              "이미 확장 DB 에 있는 이름은 건너뜁니다.", "muted")
         hint.setWordWrap(True)
@@ -289,6 +335,34 @@ class AddExtraDialog(QDialog):
         db = self.db_combo.itemData(index) if index >= 0 else text.split(" ")[0]
         names = [n.strip() for line in self.names_edit.toPlainText().splitlines() for n in line.split(",")]
         return db, [n for n in names if n]
+
+    def extra_fields(self) -> dict:
+        """선택 입력한 분류·보조 분류·부위·고유 외형·별칭·메모."""
+        text = self.primary_combo.currentText().strip()
+        idx = self.primary_combo.findText(text)
+        primary = self.primary_combo.itemData(idx) if idx >= 0 else text.split(" ")[0]
+        if primary == "(나중에" or not primary:
+            primary = ""
+        fields = {}
+        if primary:
+            fields["primary"] = primary
+            sec = "|".join(s.strip() for s in self.secondary_edit.text().replace(",", "|").split("|") if s.strip())
+            if sec:
+                fields["secondary"] = sec
+            reg = "|".join(s.strip() for s in self.regions_edit.text().replace(",", "|").replace(" ", "|").split("|") if s.strip())
+            if reg:
+                fields["regions"] = reg
+            if self.identity_box.isChecked():
+                fields["identity"] = "1"
+            if self._initial_rating:
+                fields["rating"] = self._initial_rating
+        aliases = "|".join(s.strip() for s in self.aliases_edit.text().replace(",", "|").split("|") if s.strip())
+        if aliases:
+            fields["aliases"] = aliases
+        note = self.note_edit.text().strip()
+        if note:
+            fields["note"] = note
+        return fields
 
 
 class CheckPage(QWidget):

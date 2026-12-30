@@ -214,5 +214,97 @@ class CoreTests(unittest.TestCase):
         self.assertEqual((p.get("masterpiece").type, p.get("masterpiece").db), (core.TYPE_CUSTOM, ""))
 
 
+class LocalImportAndGuessTests(unittest.TestCase):
+    def test_import_local_dict_json_and_csv(self):
+        import json
+        from tools import extra
+        config = tagdb.load_config(include_local=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "export.json"
+            bundle.write_text(json.dumps({
+                "format": extra.LOCAL_DICT_FORMAT,
+                "version": 1,
+                "custom_tags": [
+                    {"name": "soft rim glow", "primary": "effect/lighting", "secondary": ["style/art_style"],
+                     "note": "테스트 메모", "aliases": ["rim glow"]},
+                ],
+                "guess": [{"pattern": "* relief", "primary": "!"}, {"pattern": "* trim", "primary": "clothes/detail"}],
+                "no_head": ["curtain"],
+            }, ensure_ascii=False), encoding="utf-8")
+            tags, rules, nh = extra.read_import_file(bundle)
+            self.assertEqual(len(tags), 1)
+            self.assertEqual(len(rules), 2)
+            self.assertEqual(nh, ["curtain"])
+            rows, added, updated, skipped, errors = extra.import_tags(tags, EXTRA, "user", source_tags(), config)
+            self.assertEqual(errors, [])
+            self.assertEqual(added, ["soft rim glow"])
+            self.assertEqual(updated, [])
+            self.assertEqual(skipped, [])
+            added_row = next(r for r in rows if r["name"] == "soft rim glow")
+            self.assertEqual(added_row["primary"], "effect/lighting")
+            self.assertEqual(added_row["secondary"], "style/art_style")
+            self.assertEqual(added_row["aliases"], "rim glow")
+            merged, ap, anh, g_errs = extra.merge_local_guess({}, rules, nh, config)
+            self.assertEqual(g_errs, [])
+            self.assertEqual((ap, anh), (2, 1))
+            local_path = Path(tmp) / "guess.json"
+            tagdb.write_local_guess(merged, local_path)
+            loaded = tagdb.read_local_guess(local_path)
+            combined = tagdb.merge_guess_config(config["guess"], loaded)
+            self.assertEqual(combined["patterns"][0]["pattern"], "* relief")
+            self.assertEqual(combined["patterns"][0]["primary"], "!")
+            self.assertIn("curtain", combined["no_head"])
+
+    def test_guess_lines_parse_and_format_block(self):
+        from tools import extra
+        rules = extra.parse_guess_lines("* relief => !\n* gauntlets => clothes/handwear | hands | rating=g\n")
+        self.assertEqual(rules[0], {"pattern": "* relief", "primary": "!"})
+        self.assertEqual(extra.format_guess_rule(rules[0]), "* relief => !")
+        self.assertEqual(extra.format_guess_rule(rules[1]), "* gauntlets => clothes/handwear | hands | rating=g")
+
+    def test_same_as_protected_regions_str_priority_and_legacy_compat(self):
+        from tools import extra
+        config = tagdb.load_config(include_local=False)
+        # 1) same_as 행은 primary 덮어쓰기에서 보호된다
+        same_as_extra = list(EXTRA) + [row("model", "peace sign", same_as="v")]
+        rows, added, updated, skipped, errs = extra.import_tags(
+            [{"name": "peace sign", "primary": "action/gesture"}], same_as_extra, "model", source_tags(), config, update_existing=True,
+        )
+        self.assertEqual((errs, added, updated), ([], [], []))
+        self.assertTrue(any("same_as" in s for s in skipped), skipped)
+
+        # 2) 문자열형 regions 정규화 + 차단 규칙 우선순위 보존(새 규칙이 기존 포괄 규칙보다 앞에 옴)
+        existing = {"patterns": [{"pattern": "* trim", "primary": "clothes/detail"}], "no_head": []}
+        incoming = [
+            {"pattern": "nebula prism trim", "primary": "!"},
+            {"pattern": "* gauntlets", "primary": "clothes/handwear", "regions": "hands"},
+        ]
+        merged, ap, anh, g_errs = extra.merge_local_guess(existing, incoming, [], config)
+        self.assertEqual(g_errs, [])
+        self.assertEqual(ap, 2)
+        self.assertEqual([r["pattern"] for r in merged["patterns"]], ["nebula prism trim", "* gauntlets", "* trim"])
+        self.assertEqual(merged["patterns"][1]["regions"], ["hands"])
+
+        # 3) 구버전 코어 하위 호환: 차단 규칙이 있을 때 pack.guess.patterns 에는 '!' 가 없고 rules 에 전체 우선순위 보존
+        cfg_with_block = dict(config, guess=tagdb.merge_guess_config(config["guess"], merged))
+        pack_data, _ = builder.build_pack(source_tags(), {"file": "f.csv", "date": "2026-10-01", "rows": len(SOURCE)},
+                                          overlay_rows(), EXTRA, cfg_with_block)
+        self.assertFalse(any(r.get("primary") == "!" for r in pack_data["guess"]["patterns"]))
+        self.assertEqual(pack_data["guess"]["rules"][0], {"pattern": "nebula prism trim", "primary": "!"})
+        p = core.TagPack(pack_data)
+        res = core.organize("nebula prism trim, gold trim", p, core.Options(guess=True))
+        by_text = {t["text"]: t for t in res.report["tokens"]}
+        self.assertEqual(by_text["nebula prism trim"]["primary"], "unknown")
+        self.assertEqual(by_text["gold trim"]["primary"], "clothes/detail")
+
+        # 4) local/guess.json 충돌 검사 (expected 해시 불일치 시 OverlayChanged)
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = Path(tmp) / "guess.json"
+            h1 = tagdb.write_local_guess(merged, gp, expected=None)
+            tagdb.write_local_guess({"patterns": [], "no_head": ["gold"]}, gp, expected=h1)
+            with self.assertRaises(tagdb.OverlayChanged):
+                tagdb.write_local_guess(merged, gp, expected=h1)
+
+
 if __name__ == "__main__":
     unittest.main()
