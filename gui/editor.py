@@ -10,12 +10,12 @@ import html
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QCompleter, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
-    QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QSplitterHandle, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from tools import extra, fix
@@ -27,6 +27,7 @@ from .store import MAX_EDIT, SITE_TYPE_LABELS, TYPE_LABELS, ConflictError, Resul
 
 RATINGS = ("", "g", "s", "q", "e")
 RATING_TEXT = {"": "없음", **theme.RATING_NAMES}
+REGION_AUTO_MAINS = frozenset({"body", "clothes", "action"})
 EDITOR_HELP = theme.help_text(
     ("태그 고르기", "왼쪽 목록이나 미리보기 표에서 고르면 여기서 분류를 고칩니다"),
     ("여러 개", "Ctrl·Shift 로 고르면 건드린 칸만 모두에 같은 값으로 씁니다. '(여러 값)' 칸은 그대로 둡니다"),
@@ -69,6 +70,125 @@ def _wrap(layout) -> QWidget:
     return w
 
 
+class _NoWheelComboBox(QComboBox):
+    """스크롤 영역 안에서 포커스 없이 마우스 휠을 굴릴 때 분류 값이 의도치 않게 바뀌는 것을 막는다."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _FlexCheckBox(QCheckBox):
+    """긴 설명 체크박스가 좁은 폼의 가로 최소 폭을 밀어내지 않도록 최소 폭만 완화한다."""
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), 40), hint.height())
+
+
+class _DividerHandle(QSplitterHandle):
+    """히트 영역은 넉넉히 두되 정중앙에 얇은 경계선(1px)과 절제된 그립 바를 그려 높이 조절을 직관적으로 알린다."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: QSplitter) -> None:
+        super().__init__(orientation, parent)
+        self._hovered = False
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setToolTip("위아래로 끌어 편집 영역과 참고 탭의 높이를 조절합니다")
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect()
+        mid_y = rect.height() / 2.0
+        if self._hovered:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(theme.color("selected"))
+            painter.drawRoundedRect(QRectF(0, 1, rect.width(), max(2, rect.height() - 2)), 3, 3)
+        line_color = theme.color("accent") if self._hovered else theme.color("border")
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(line_color)
+        painter.drawRect(QRectF(0, mid_y - 0.5, rect.width(), 1.0))
+        grip_w = min(32.0, max(16.0, rect.width() * 0.12))
+        grip_color = theme.color("accent") if self._hovered else QColor(theme.color("muted"))
+        if not self._hovered:
+            grip_color.setAlpha(110)
+        painter.setBrush(grip_color)
+        painter.drawRoundedRect(QRectF((rect.width() - grip_w) / 2.0, mid_y - 1.5, grip_w, 3.0), 1.5, 1.5)
+
+
+class _DividerSplitter(QSplitter):
+    def createHandle(self) -> QSplitterHandle:
+        return _DividerHandle(self.orientation(), self)
+
+
+class _RegionGrid(QWidget):
+    """부위 체크박스 격자 — 넓은 폭에서는 3열, 좁은 폭에서는 2열로 재배치해 가로 잘림·세로 겹침을 막는다."""
+
+    def __init__(self, regions: Sequence[str], on_click: Callable[[str], None], parent=None) -> None:
+        super().__init__(parent)
+        self._cols = 3
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(theme.SPACE[1])
+        self._grid.setVerticalSpacing(0)
+        self.boxes: Dict[str, QCheckBox] = {}
+        self._ordered: List[QCheckBox] = []
+        for reg in regions:
+            box = QCheckBox(reg)
+            box.clicked.connect(lambda _=False, r=reg: on_click(r))
+            self.boxes[reg] = box
+            self._ordered.append(box)
+        self._relayout(3)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def _cols_width(self, cols: int) -> int:
+        col_widths = [0] * cols
+        for i, box in enumerate(self._ordered):
+            col_widths[i % cols] = max(col_widths[i % cols], box.sizeHint().width())
+        return sum(col_widths) + self._grid.horizontalSpacing() * max(0, cols - 1)
+
+    def _relayout(self, cols: int) -> None:
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for i, box in enumerate(self._ordered):
+            self._grid.addWidget(box, i // cols, i % cols)
+        self._cols = cols
+        self.updateGeometry()
+
+    def fit_width(self, available: int) -> None:
+        """가용 필드 폭에 맞춰 3열/2열을 선택한다."""
+        if available <= 0:
+            return
+        want = 2 if available < self._cols_width(3) else 3
+        if want != self._cols:
+            self._relayout(want)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(min(hint.width(), self._cols_width(2)))
+        return hint
+
+
 class EditorPanel(QWidget):
     saved = Signal(list, bool)      # (고친 태그 이름, 다음 태그로 넘어갈지)
 
@@ -81,6 +201,8 @@ class EditorPanel(QWidget):
         self._loading = False
         self._last: Optional[Result] = None
         self._shown_main: Optional[str] = None
+        self._regions_expanded = False
+        self._regions_manual = False            # 현재 태그 편집 중 사용자가 직접 부위를 접거나 펼쳤는지
         self.touched_regions: set = set()       # 여러 태그일 때 사용자가 누른 부위(누른 것만 더하고 뺀다)
         self.before_save: Optional[Callable[[], bool]] = None     # True 를 돌려주면 저장하지 않는다(선택 전환 중)
         self._timer = QTimer(self, singleShot=True, interval=150)
@@ -125,18 +247,19 @@ class EditorPanel(QWidget):
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         form.setHorizontalSpacing(theme.SPACE[2])
         form.setVerticalSpacing(theme.SPACE[1])
         self.field_labels: Dict[str, QLabel] = {}
 
-        self.main_combo = QComboBox()
+        self.main_combo = _NoWheelComboBox()
         self.main_combo.setPlaceholderText("(여러 값)")
         for c in self.store.categories:                 # 표의 분류 칩과 같은 색
             self.main_combo.addItem(_swatch(c.get("color")), f"{c.get('label', c['id'])}  {c['id']}", c["id"])
         self.main_combo.insertSeparator(self.main_combo.count())
         self.main_combo.addItem(_swatch(self.store.colors.get("etc")), "보류  etc (뜻이 불확실)", "etc")
         self.main_combo.activated.connect(self._main_activated)
-        self.sub_combo = QComboBox()
+        self.sub_combo = _NoWheelComboBox()
         self.sub_combo.setPlaceholderText("(여러 값)")
         self.sub_combo.activated.connect(lambda _: self._touch("primary"))
         self._add_row(form, "primary", "메인", self.main_combo)
@@ -151,20 +274,35 @@ class EditorPanel(QWidget):
             self.rating_group.addButton(b)
             rating_row.addWidget(b)
         self.rating_group.buttonClicked.connect(lambda _: self._touch("rating"))
-        self._add_row(form, "rating", "등급", _wrap(rating_row))
+        rating_wrap = _wrap(rating_row)
+        rating_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self._add_row(form, "rating", "등급", rating_wrap)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(theme.SPACE[2])
-        grid.setVerticalSpacing(0)
-        self.region_boxes: Dict[str, QCheckBox] = {}
-        for i, reg in enumerate(self.store.regions):
-            box = QCheckBox(reg)
-            box.clicked.connect(lambda _=False, r=reg: self._region_clicked(r))
-            self.region_boxes[reg] = box
-            grid.addWidget(box, i // 3, i % 3)
-        self._add_row(form, "regions", "부위", _wrap(grid))
+        self.regions_toggle = QPushButton("없음")
+        self.regions_toggle.setProperty("toggle", True)
+        self.regions_toggle.setProperty("empty", True)
+        self.regions_toggle.setCursor(Qt.PointingHandCursor)
+        self.regions_toggle.setMinimumWidth(0)
+        self.regions_toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        theme.decorate(self.regions_toggle, "chevron-right")
+        self.regions_toggle.clicked.connect(self._toggle_regions)
 
-        self.identity_box = QCheckBox("캐릭터 고유 외형 (body·subject/species 만)")
+        self.region_grid_widget = _RegionGrid(self.store.regions, self._region_clicked)
+        self.region_boxes: Dict[str, QCheckBox] = self.region_grid_widget.boxes
+
+        regions_box = QVBoxLayout()
+        regions_box.setContentsMargins(0, 0, 0, 0)
+        regions_box.setSpacing(theme.SPACE[0])
+        regions_box.addWidget(self.regions_toggle)
+        regions_box.addWidget(self.region_grid_widget)
+        regions_wrap = _wrap(regions_box)
+        regions_wrap.setMinimumWidth(0)
+        regions_wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._add_row(form, "regions", "부위", regions_wrap)
+
+        self.identity_box = _FlexCheckBox("캐릭터 고유 외형 (body·subject/species 만)")
+        self.identity_box.setToolTip("캐릭터 고유 외형 (body·subject/species 만)")
+        self.identity_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.identity_box.clicked.connect(self._identity_clicked)
         self._add_row(form, "identity", "identity", self.identity_box)
 
@@ -183,22 +321,35 @@ class EditorPanel(QWidget):
         self.note_edit.textEdited.connect(lambda _: self._touch("note"))
         self._add_row(form, "note", "메모", self.note_edit)
 
-        outer.addLayout(form)
+        form_host = QWidget()
+        form_host_layout = QVBoxLayout(form_host)
+        form_host_layout.setContentsMargins(0, 0, theme.SPACE[0], 0)
+        form_host_layout.setSpacing(0)
+        form_host_layout.addLayout(form)
+        form_host_layout.addStretch(1)
+
+        self.form_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        self.form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.form_scroll.setWidget(form_host)
+        self.form_scroll.setMinimumHeight(96)
+        self.form_scroll.viewport().installEventFilter(self)
+        self._form_layout = form
 
         self.message = QLabel(wordWrap=True, textFormat=Qt.RichText)
         self.message.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.message.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
-        scroll.setWidget(self.message)
-        card = QFrame()
-        card.setProperty("role", "card")
-        card_layout = QVBoxLayout(card)
+        self._message_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        self._message_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._message_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self._message_scroll.setWidget(self.message)
+        self.message_card = QFrame()
+        self.message_card.setProperty("role", "card")
+        card_layout = QVBoxLayout(self.message_card)
         card_layout.setContentsMargins(theme.SPACE[2], theme.SPACE[1], theme.SPACE[2], theme.SPACE[1])
-        card_layout.addWidget(scroll)
-        card.setMinimumHeight(80)
-        card.setMaximumHeight(130)              # 남는 높이는 아래 참고 탭(증거)에
-        outer.addSpacing(theme.SPACE[1])
-        outer.addWidget(card)
+        card_layout.addWidget(self._message_scroll)
+        self.message_card.setMinimumHeight(52)
+        self.message_card.setMaximumHeight(110)     # 내용에 맞춰 52~110px 가변, 남는 높이는 폼·참고 탭에
+        self.message_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         buttons = QHBoxLayout()
         self.reset_btn = theme.decorate(theme.ghost(QPushButton("입력 취소")), "undo")
@@ -217,9 +368,16 @@ class EditorPanel(QWidget):
         buttons.addStretch(1)
         buttons.addWidget(self.save_btn)
         buttons.addWidget(self.next_btn)
-        outer.addLayout(buttons)
 
-        # 참고 자료: 증거와 선례를 탭으로 겹쳐 남는 높이를 함께 쓴다(창 높이 900 에서 폼이 눌리지 않게)
+        edit_pane = QWidget()
+        edit_layout = QVBoxLayout(edit_pane)
+        edit_layout.setContentsMargins(0, 0, 0, theme.SPACE[0])
+        edit_layout.setSpacing(theme.SPACE[1])
+        edit_layout.addWidget(self.form_scroll, 1)
+        edit_layout.addWidget(self.message_card)
+        edit_layout.addLayout(buttons)
+
+        # 참고 자료: 증거와 선례를 탭으로 묶고, 위 편집 영역과 세로 스플리터로 비율을 조절한다
         self.refs = QTabWidget()
         self.refs.addTab(self.evidence, "Danbooru 증거")
         similar = QVBoxLayout()
@@ -229,8 +387,16 @@ class EditorPanel(QWidget):
         similar.addWidget(self.similar_list, 1)
         self.refs.addTab(_wrap(similar), "같은 계열 선례")
         self.refs.setTabToolTip(1, "더블클릭하면 그 분류를 폼에 가져옵니다")
-        self.refs.setMinimumHeight(150)
-        outer.addWidget(self.refs, 1)
+        self.refs.setMinimumHeight(96)
+
+        self.v_splitter = _DividerSplitter(Qt.Vertical)
+        self.v_splitter.setHandleWidth(10)
+        self.v_splitter.setChildrenCollapsible(False)
+        self.v_splitter.addWidget(edit_pane)
+        self.v_splitter.addWidget(self.refs)
+        self.v_splitter.setStretchFactor(0, 3)
+        self.v_splitter.setStretchFactor(1, 2)
+        outer.addWidget(self.v_splitter, 1)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
     def _add_row(self, form: QFormLayout, key: str, text: str, widget: QWidget) -> None:
@@ -245,6 +411,7 @@ class EditorPanel(QWidget):
         self.names = [n for n in dict.fromkeys(names) if n in self.store.by_name]
         self.dirty = set()
         self.touched_regions = set()
+        self._regions_manual = False
         self._loading = True
         mixed = "(여러 값)" if len(self.names) > 1 else "(고르세요)"
         self.main_combo.setPlaceholderText(mixed)
@@ -275,6 +442,7 @@ class EditorPanel(QWidget):
             self._loading = False
         self.dirty, self.touched_regions = dirty, touched
         self._sync_enabled()
+        self._sync_regions_ui(auto=not self._regions_manual)
         self._mark_dirty()
         self._update_preview()
 
@@ -408,6 +576,7 @@ class EditorPanel(QWidget):
             edit.setText(values[key] or "")
             edit.setPlaceholderText("(여러 값)" if values[key] is None else edit.property("ph"))
         self._sync_enabled()
+        self._sync_regions_ui(auto=not self._regions_manual)
 
     def _fill_subs(self, main: Optional[str]) -> None:
         self._shown_main = main
@@ -451,11 +620,62 @@ class EditorPanel(QWidget):
             self._fill_subs(main)
             self.sub_combo.setCurrentIndex(0)
         self._touch("primary")
+        if not self._regions_manual:
+            self._sync_regions_ui(auto=True)
 
     def _region_clicked(self, region: str) -> None:
         # 여러 태그: 누른 부위만 바꾼다 — 켜면 모두에 더하고, 끄면 모두에서 빼고, '일부만'(■)으로 돌리면 그대로
         self.touched_regions.add(region)
+        self._update_regions_summary()
         self._touch("regions")
+
+    def _toggle_regions(self) -> None:
+        self._regions_manual = True
+        self._set_regions_expanded(not self._regions_expanded)
+
+    def _set_regions_expanded(self, expanded: bool) -> None:
+        self._regions_expanded = expanded
+        self.region_grid_widget.setVisible(expanded)
+        theme.decorate(self.regions_toggle, "chevron-down" if expanded else "chevron-right")
+        if expanded:
+            self._sync_region_columns()
+
+    def _should_auto_expand_regions(self) -> bool:
+        if not self.names:
+            return False
+        if any(b.checkState() != Qt.Unchecked for b in self.region_boxes.values()):
+            return True
+        main = self.main_combo.currentData()
+        return main in REGION_AUTO_MAINS
+
+    def _update_regions_summary(self) -> None:
+        checked = [r for r, b in self.region_boxes.items() if b.checkState() == Qt.Checked]
+        partial = [r for r, b in self.region_boxes.items() if b.checkState() == Qt.PartiallyChecked]
+        parts: List[str] = []
+        if checked:
+            shown = ", ".join(checked[:3]) + (f" 외 {len(checked) - 3}개" if len(checked) > 3 else "")
+            parts.append(shown)
+        if partial:
+            shown = ", ".join(partial[:2]) + (f" 외 {len(partial) - 2}개" if len(partial) > 2 else "")
+            parts.append(f"일부: {shown}")
+        text = " · ".join(parts) if parts else "없음"
+        empty = not parts
+        self.regions_toggle.setText(text)
+        if bool(self.regions_toggle.property("empty")) != empty:
+            self.regions_toggle.setProperty("empty", empty)
+            theme.repolish(self.regions_toggle)
+        tip_lines: List[str] = []
+        if checked:
+            tip_lines.append("선택: " + ", ".join(checked))
+        if partial:
+            tip_lines.append("일부 태그만 선택: " + ", ".join(partial))
+        tip_lines.append("클릭해 부위 체크박스를 접거나 펼칩니다")
+        self.regions_toggle.setToolTip("\n".join(tip_lines))
+
+    def _sync_regions_ui(self, auto: bool = False) -> None:
+        self._update_regions_summary()
+        if auto:
+            self._set_regions_expanded(self._should_auto_expand_regions())
 
     def _identity_clicked(self) -> None:
         if self.identity_box.isTristate():
@@ -567,6 +787,7 @@ class EditorPanel(QWidget):
             self.save_btn.setText("저장")
             self.save_btn.setEnabled(False)
             self.next_btn.setEnabled(False)
+            self._sync_message_card_height()
             return
         plan = self.plan()
         res = self.store.preview_plan(plan, etc=self._is_etc())
@@ -595,6 +816,36 @@ class EditorPanel(QWidget):
         self.save_btn.setText("확인(잠금)" if lock_only else "저장")
         self.save_btn.setToolTip("바꾼 것 없이 reviewed 로 잠급니다(자동 단계가 덮어쓰지 않음) · Ctrl+S" if lock_only
                                  else "Ctrl+S")
+        self._sync_message_card_height()
+
+    def _sync_message_card_height(self) -> None:
+        """미리보기·오류 카드 높이를 내용 줄 수에 맞춰 52~110px 범위로 자동 조절한다."""
+        avail = max(160, self._message_scroll.viewport().width() or (self.width() - theme.SPACE[3] * 2 - theme.SPACE[2] * 2))
+        text_h = self.message.heightForWidth(avail) if self.message.text() else 0
+        if text_h <= 0:
+            text_h = self.message.sizeHint().height()
+        target = max(52, min(110, text_h + theme.SPACE[1] * 2 + 8))
+        if self.message_card.minimumHeight() != target or self.message_card.maximumHeight() != target:
+            self.message_card.setFixedHeight(target)
+
+    def _sync_region_columns(self) -> None:
+        """폼 스크롤 뷰포트 폭에서 라벨 열을 뺀 가용 폭에 맞춰 부위 체크박스를 3열/2열로 맞춘다."""
+        vp_w = self.form_scroll.viewport().width()
+        if vp_w <= 0:
+            return
+        label_w = max((lbl.sizeHint().width() for lbl in self.field_labels.values()), default=60)
+        avail = vp_w - label_w - self._form_layout.horizontalSpacing() - theme.SPACE[0] - 4
+        self.region_grid_widget.fit_width(avail)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.form_scroll.viewport() and event.type() == QEvent.Resize:
+            self._sync_region_columns()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_region_columns()
+        self._sync_message_card_height()
 
     def save(self, advance: bool) -> None:
         if self.before_save is not None and self.before_save():
@@ -640,6 +891,7 @@ class EditorPanel(QWidget):
             self._loading = False
         self.dirty |= {"primary", "rating", "regions", "identity", "secondary"}
         self._sync_enabled()
+        self._sync_regions_ui(auto=not self._regions_manual)
         self._mark_dirty()
         self._update_preview()
 

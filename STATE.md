@@ -1,9 +1,10 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-30 · **브랜치/커밋:** `main` (한영 검색 알고리즘 고도화 · GUI IME 실시간 검색 · 전체 종류 기본값 · 한글명 컬럼)
-- **현재 단계:** 한영 태그 사전 검색 엔진(Python↔JS·GUI) 고도화 및 IME 실시간 검색·로컬 사전 복구 완료
+- **갱신:** 2026-12-30 · **브랜치/커밋:** `main` (GUI 편집 패널 세로 축소 레이아웃·부위 자동 접기/펼치기·경계선 스플리터)
+- **현재 단계:** GUI 편집 패널 세로 축소 겹침 해결(폼 스크롤·반응형 부위 격자·자동 접기/펼치기·세로 스플리터·증거 통합 스크롤) 완료
 
 ## 방금 끝난 일
+- **GUI 편집 패널 세로 축소 레이아웃 & UX 개선:** `gui/editor.py`·`gui/evidence_panel.py`·`gui/app.py`·`gui/theme.py`에서 창 세로 축소 시 `부위` 체크박스 겹침·소실 및 `등급` 2번째 줄(`explicit`) 잘림을 근본 해결. 무테두리 폼 `QScrollArea`(콤보박스 포커스 없는 휠 보호), 반응형 2열/3열 `_RegionGrid`, 태그별 `부위` 자동 접기/펼치기(`body`·`clothes`·`action` 또는 부위 선택 시 자동 펼침 + 수동 토글), 내용 맞춤 미리보기 카드(52~110px) + 고정 액션바, 얇은 경계선·중앙 그립 핸들 세로 `QSplitter`(`editor_splitter` 상태 `QSettings` 저장), `EvidencePanel` 한영 사전+Danbooru 증거 통합 스크롤 적용. 회귀 테스트(`tests/test_gui.py`) 및 다중 해상도·라이트/다크 PNG 시각 검증 완료.
 - **한영 검색 엔진 고도화 & 콜론 파서 수정:** `tools/glossary.py` · `extension/engine/glossary.js`에 균형형 다단계 스코어링(원형 최우선 → 공백 무시 → 2글자+ 외래어 표기 완화 `버추얼↔버츄얼` 등 → 한글명 단어 경계 우선 → 겹받침 포함 IME 자모 접두/부분 매칭 → 다중 단어 AND·설명문 폴백)과 괄호 인식 콜론 파서(`repair_colon_entries`로 기존 로컬 사전 135건 복구·`extension/data` 재빌드) 반영.
 - **GUI 태그 목록 UX·IME·성능 개선:** `gui/pages.py`·`gui/models.py`·`gui/store.py`에서 기본 종류 필터를 최상단 `전체 종류`로 변경, `SearchLineEdit` IME `preedit` 실시간 반영(단독 자모 1글자 깜빡임 방지, 디바운스 `80ms`), 사전 경량 색인화(`str.translate` 포함, 실측 275ms → 45~109ms), `한글명` 컬럼 추가(사전 미로드 시 숨김) 및 검색 중 자동 관련도 정렬·헤더 클릭 정렬 연동 구현.
 - **기본 가중치 `1.0` 원형 보존 (`keep_default_weight`):** Python↔JS 코어(`bmk_tag_organizer_core.py`, `extension/engine/core.js`)에 `Token.explicit_weight`·`Options.keep_default_weight`(기본 `False`)를 추가해 `1.0::tag ::`·`(tag:1.0)` 원형 보존 및 `nai ↔ comfyui` 변환 시 대응 `1.0` 유지 구현(CLI·GUI 미리보기·크롬 확장 설정 토글 연동).

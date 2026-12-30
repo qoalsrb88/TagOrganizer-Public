@@ -286,6 +286,11 @@ def stylesheet(t: Dict[str, str]) -> str:
     QPushButton[ghost="true"]:hover {{ background:{surface2}; color:{fg}; }}
     QPushButton[ghost="true"]:pressed {{ background:{selected}; }}
     QPushButton[ghost="true"]:disabled {{ background:transparent; color:{disabled}; }}
+    QPushButton[toggle="true"] {{ background:transparent; border:1px solid transparent; border-radius:6px; padding:3px 6px; text-align:left; color:{fg}; }}
+    QPushButton[toggle="true"][empty="true"] {{ color:{muted}; }}
+    QPushButton[toggle="true"]:hover {{ background:{surface2}; }}
+    QPushButton[toggle="true"]:pressed {{ background:{selected}; }}
+    QPushButton[toggle="true"]:focus {{ border-color:{accent}; }}
     QPushButton[tool="true"] {{ padding:0; min-width:24px; max-width:24px; min-height:24px; max-height:24px; }}
     QPushButton[help="true"] {{ background:transparent; color:{muted}; border:1px solid {border}; border-radius:9px; padding:0; min-width:16px; max-width:16px; min-height:16px; max-height:16px; font-size:11px; font-weight:600; }}
     QPushButton[help="true"]:hover {{ color:{accent}; border-color:{accent}; }}

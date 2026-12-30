@@ -569,6 +569,53 @@ class WindowTests(unittest.TestCase):
         self.editor.set_names(["smile"])
         self.assertFalse(label.property("dirty"))
 
+    def test_regions_auto_collapse_and_manual_toggle(self):
+        # body·clothes·action 또는 부위가 있는 태그는 자동 펼침, 그 외 비어 있는 태그는 자동 접힘
+        self.editor.set_names(["long_hair"])                                # body/hair · head
+        self.assertTrue(self.editor._regions_expanded)
+        self.assertTrue(self.editor.region_grid_widget.isVisibleTo(self.editor))
+        self.assertIn("head", self.editor.regions_toggle.text())
+
+        self.editor.set_names(["maple_leaf"])                               # etc · 부위 없음
+        self.assertFalse(self.editor._regions_expanded)
+        self.assertFalse(self.editor.region_grid_widget.isVisibleTo(self.editor))
+        self.assertEqual(self.editor.regions_toggle.text(), "없음")
+
+        # 수동 토글은 현재 태그에서 유지되고, 다른 태그로 넘어가면 자동 규칙으로 돌아온다
+        self.editor.regions_toggle.click()
+        self.assertTrue(self.editor._regions_expanded)
+        self.editor.set_names(["wlop"])                                     # style/artist · 부위 없음
+        self.assertFalse(self.editor._regions_expanded)
+
+        # 수동 조작 전 메인을 clothes 로 바꾸면 자동 펼침, background 로 되돌리면(부위 미체크) 자동 접힘
+        self.choose_main("clothes")
+        self.assertTrue(self.editor._regions_expanded)
+        self.choose_main("background")
+        self.assertFalse(self.editor._regions_expanded)
+
+        # 다중 선택 시 일부에만 있는 부위는 요약에 '일부:' 로 표시되고 자동 펼침
+        self.editor.set_names(["smile", "long_hair"])
+        self.assertTrue(self.editor._regions_expanded)
+        self.assertIn("일부:", self.editor.regions_toggle.text())
+
+    def test_editor_vertical_shrink_no_region_overlap(self):
+        self.select(self.win.list_page, ["shirt"])                          # clothes · front_torso|back
+        self.win.show()
+        for width, height in ((1300, 900), (1300, 620), (1100, 560)):
+            self.win.resize(width, height)
+            self.win.splitter.setSizes([width - 360, 360])
+            QTest.qWait(20)
+            self.assertTrue(self.editor._regions_expanded)
+            boxes = list(self.editor.region_boxes.values())
+            geoms = [b.geometry() for b in boxes]
+            for i, (box, g1) in enumerate(zip(boxes, geoms)):
+                self.assertGreaterEqual(g1.height(), box.sizeHint().height())
+                for g2 in geoms[i + 1:]:
+                    self.assertFalse(g1.intersects(g2), f"부위 체크박스 겹침: {g1} vs {g2}")
+            rat_wrap = self.editor.rating_group.buttons()[0].parentWidget()
+            exp_btn = self.rating_button("e")
+            self.assertLessEqual(exp_btn.geometry().bottom(), rat_wrap.height())
+
     def test_check_page(self):
         self.store.apply(["smile"], {"rating": "s"})
         self.win.check_page.run()

@@ -109,6 +109,8 @@ class MainWindow(QMainWindow):
             self.resize(1500, 900)
         if settings.value("splitter"):
             self.splitter.restoreState(settings.value("splitter"))
+        if settings.value("editor_splitter"):
+            self.editor.v_splitter.restoreState(settings.value("editor_splitter"))
         self._update_status()
 
     def _make_actions(self) -> None:
@@ -378,6 +380,7 @@ class MainWindow(QMainWindow):
         settings = QSettings("BMK", "TagOrganizer")
         settings.setValue("geometry", self.saveGeometry())
         settings.setValue("splitter", self.splitter.saveState())
+        settings.setValue("editor_splitter", self.editor.v_splitter.saveState())
         self.preview_page.save_state(settings)
         super().closeEvent(event)
 
