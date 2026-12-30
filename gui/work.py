@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFontDatabase, QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 import bmk_tag_organizer_core as core
-from tools import builder, sync, tagdb
+from tools import builder, sync, tagdb, weight_adjust
 
 from . import jobs, ops, theme
 from .arrange_panel import ArrangementPanel
@@ -257,6 +257,9 @@ class PreviewPage(QWidget):
         self.sentences.setChecked(True)
         self.sentences.setToolTip("문장 끝 마침표(. 뒤 빈칸)를 쉼표처럼 나누고, 마침표로 끝나는 문장은 자연어 청크에 입력 "
                                   "그대로 둡니다. st. louis·monkey d. luffy 처럼 마침표가 든 태그는 그대로")
+        self.keep_default_weight = QCheckBox("기본 가중치(1.0) 보존")
+        self.keep_default_weight.setToolTip("원문에 명시된 1.0::tag :: / (tag:1.0) 표기를 벗기지 않고 보존합니다. "
+                                            "입력창에서 Ctrl+↑/↓로 1.0에 도달할 때도 함께 적용됩니다.")
         bar = QHBoxLayout()
         for w in (self.preset, self.max_rating, self.rules, self.dialect, self.priority, self.out_dialect, self.order,
                   self.one_line):
@@ -269,7 +272,7 @@ class PreviewPage(QWidget):
         self._dialect_changed()
         second = QHBoxLayout()
         second.addWidget(self.exclude, 1)
-        for w in (self.comments, self.sentences):
+        for w in (self.comments, self.sentences, self.keep_default_weight):
             second.addWidget(w)
             signal = w.toggled if isinstance(w, QCheckBox) else w.currentIndexChanged
             signal.connect(lambda *_: self._timer.start())
@@ -278,8 +281,9 @@ class PreviewPage(QWidget):
 
         self.split = QSplitter(Qt.Vertical)
         self.input = QPlainTextEdit(SAMPLE)
-        self.input.setPlaceholderText("정리할 프롬프트 — 아래 경계선을 끌어 높이를 바꿉니다")
+        self.input.setPlaceholderText("정리할 프롬프트 (Ctrl+↑/↓ 가중치 0.1 · Ctrl+Shift+↑/↓ 0.05) — 아래 경계선을 끌어 높이를 바꿉니다")
         self.input.setMinimumHeight(44)
+        self.input.installEventFilter(self)
         self.input.textChanged.connect(self._timer.start)
         self.split.addWidget(self.input)
 
@@ -406,11 +410,56 @@ class PreviewPage(QWidget):
         return {"preset": self.preset, "max_rating": self.max_rating, "rules": self.rules, "input_dialect": self.dialect,
                 "dialect_priority": self.priority, "output_dialect": self.out_dialect, "order": self.order,
                 "one_line": self.one_line, "exclude": self.exclude, "comments": self.comments,
-                "sentences": self.sentences, "show_removed": self.show_removed, "result_tab": self.result_tabs,
+                "sentences": self.sentences, "keep_default_weight": self.keep_default_weight,
+                "show_removed": self.show_removed, "result_tab": self.result_tabs,
                 "input": self.input}
 
     def _dialect_changed(self, *_) -> None:
         self.priority.setEnabled(self.dialect.currentData() == core.AUTO_DIALECT)
+
+    def _weight_mode(self, text: str) -> str:
+        out = self.out_dialect.currentData()
+        if out == "nai":
+            return "novelai"
+        if out in ("comfyui", "anima"):
+            return "webui"
+        inp = self.dialect.currentData()
+        if inp == "nai":
+            return "novelai"
+        if inp in ("comfyui", "anima"):
+            return "webui"
+        prio = (self.priority.currentData() or "").split(",")
+        fallback = "novelai" if prio and prio[0] == "nai" else "webui"
+        return weight_adjust.detect_weight_mode(text, fallback=fallback)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input and event.type() == QEvent.KeyPress:
+            mods = event.modifiers()
+            if (mods & Qt.ControlModifier) and not (mods & Qt.AltModifier) and event.key() in (Qt.Key_Up, Qt.Key_Down):
+                direction = 1 if event.key() == Qt.Key_Up else -1
+                step = weight_adjust.FINE_WEIGHT_STEP if (mods & Qt.ShiftModifier) else weight_adjust.DEFAULT_WEIGHT_STEP
+                text = self.input.toPlainText()
+                cur = self.input.textCursor()
+                res = weight_adjust.adjust_prompt_weight(
+                    text,
+                    cur.selectionStart(),
+                    cur.selectionEnd(),
+                    mode=self._weight_mode(text),
+                    direction=direction,
+                    step=step,
+                    keep_default_weight=self.keep_default_weight.isChecked(),
+                )
+                if res is not None:
+                    cur.beginEditBlock()
+                    cur.setPosition(res.replace_start)
+                    cur.setPosition(res.replace_end, QTextCursor.KeepAnchor)
+                    cur.insertText(res.replacement)
+                    cur.endEditBlock()
+                    cur.setPosition(res.selection_start)
+                    cur.setPosition(res.selection_end, QTextCursor.KeepAnchor)
+                    self.input.setTextCursor(cur)
+                    return True
+        return super().eventFilter(obj, event)
 
     def _save_options(self) -> None:
         """콤보는 위치가 아니라 값(프리셋 id 등)으로 적는다 — 프리셋을 지우거나 순서를 바꿔도 다른 것이 골라지지 않게."""
@@ -524,6 +573,7 @@ class PreviewPage(QWidget):
             "output_dialect": self.out_dialect.currentData(), "order": self.order.currentData(),
             "line_per_section": not self.one_line.isChecked(), "exclude": self.exclude.text(),
             "comments": self.comments.currentData(), "sentences": self.sentences.isChecked(),
+            "keep_default_weight": self.keep_default_weight.isChecked(),
         }
         opts.update(self.arrange.options())
         return opts

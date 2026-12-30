@@ -1,5 +1,6 @@
 // 도구 모음 패널: 붙여넣어 정렬하기, 설정, 배열 가져오기.
 
+import { attachWeightShortcut } from "../editor/weight_input.js";
 import { organize } from "../engine/core.js";
 import { findPreset, listPresets, loadCatalog, loadImported, loadPack, loadSettings, saveImported, saveSettings } from "../engine/store.js";
 import { optionsFor, summary, organizeForField } from "../engine/text.js";
@@ -7,7 +8,7 @@ import { optionsFor, summary, organizeForField } from "../engine/text.js";
 const $ = (id) => document.getElementById(id);
 const SELECTS = { default_preset: "default_preset", filter: "filter", max_rating: "max_rating", rules: "rules",
   output_dialect: "output", comments: "comments" };
-const CHECKS = ["line_per_section", "guess", "nai_button"];
+const CHECKS = ["line_per_section", "guess", "keep_default_weight", "nai_button"];
 
 function setStatus(el, message, warn = false) {
   el.textContent = message;
@@ -95,6 +96,11 @@ async function main() {
     });
   }
   $("run").addEventListener("click", sortInput);
+  attachWeightShortcut($("input"), () => {
+    const out = $("output_dialect").value;
+    const mode = out === "nai" ? "novelai" : (out === "comfyui" || out === "anima") ? "webui" : "auto";
+    return { mode, fallbackMode: "webui", keepDefaultWeight: $("keep_default_weight").checked };
+  });
   $("copy").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("output").value);
     setStatus($("status"), "복사했습니다");

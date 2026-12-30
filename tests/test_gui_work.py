@@ -204,9 +204,15 @@ class WorkWindowTests(unittest.TestCase):
 
     def wait(self, timeout=15.0):
         end = time.time() + timeout
-        while jobs.active and time.time() < end:
-            QTest.qWait(20)
-        QTest.qWait(20)
+        while time.time() < end:
+            QApplication.processEvents()
+            if not jobs.active:
+                time.sleep(0.005)
+                QApplication.processEvents()
+                if not jobs.active:
+                    break
+            else:
+                time.sleep(0.005)
         self.assertEqual(jobs.active, 0, "백그라운드 작업이 끝나지 않음")
 
     def test_preview_uses_current_edits(self):

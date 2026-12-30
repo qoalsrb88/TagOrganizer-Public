@@ -65,7 +65,9 @@ class SyncTests(unittest.TestCase):
         self.assertIn("kneeling", info["quick"]["pose"])
         self.assertEqual(info["files"][sync.PACK_REL], sync.sha256_bytes(self.pack.read_bytes()))
         self.assertEqual(list(self.target.rglob("*.sync-tmp")), [])
-        self.assertEqual(set(sync.EDITOR_FILES), {"editor.js", "model.js", "glyphs.js", "glyphs.json", "stage.js", "figure.js"})
+        self.assertEqual(set(sync.EDITOR_FILES),
+                         {"editor.js", "model.js", "glyphs.js", "glyphs.json", "stage.js", "figure.js",
+                          "weight.js", "weight_input.js"})
         for source in sync.EDITOR_FILES:
             rel = f"{sync.EDITOR_REL}/{source}"
             expected = (ROOT / sync.EDITOR_SRC / source).read_bytes().replace(b"\r\n", b"\n")
@@ -96,6 +98,23 @@ class SyncTests(unittest.TestCase):
                                 encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"framing": ["upper body"], "view": ["from above"]})
+
+    @unittest.skipUnless(shutil.which("node"), "Node 가 없음")
+    def test_synced_weight_module_loads_without_side_effects(self):
+        """노드 팩에 복사한 weight.js·weight_input.js 가 부작용 없이 로드되고 가중치 조절을 수행한다."""
+        self.run_sync()
+        url = (self.target / sync.EDITOR_REL / "weight.js").as_uri()
+        input_url = (self.target / sync.EDITOR_REL / "weight_input.js").as_uri()
+        script = (
+            f"const w = await import({json.dumps(url)});"
+            f"const wi = await import({json.dumps(input_url)});"
+            "const r = w.adjustPromptWeight('1girl, smile', 9, 9, { mode: 'novelai', direction: 1 });"
+            "console.log(JSON.stringify({ value: r.value, hasAttach: typeof wi.attachWeightShortcut === 'function' }));"
+        )
+        result = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"value": "1girl, 1.1::smile ::", "hasAttach": True})
 
     def test_second_sync_is_noop(self):
         self.run_sync()

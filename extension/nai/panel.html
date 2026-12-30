@@ -35,6 +35,7 @@
   <button id="show_chips" type="button" aria-pressed="true">색 미리보기</button>
   <button id="show_text" type="button" aria-pressed="false">텍스트</button>
   <button id="show_master" type="button" aria-pressed="false" hidden>원본</button>
+  <button id="show_glossary" type="button" aria-pressed="false" hidden>사전 검색</button>
 </nav>
 <main id="preview">
   <div id="chips"></div>
@@ -42,6 +43,15 @@
   <section id="master_body" hidden aria-label="원본 프롬프트">
     <textarea id="master_text" aria-label="원본 프롬프트" aria-describedby="master_warning" spellcheck="false"></textarea>
     <button id="master_import" type="button">입력창에서 가져오기</button>
+  </section>
+  <section id="glossary_body" hidden aria-label="한영 태그 사전 검색">
+    <div class="glossary-bar">
+      <input id="glossary_q" type="search" placeholder="영어·한글명·키워드 검색 (예: 점프, jumping, 롱헤어)" aria-label="태그 사전 검색어">
+      <select id="glossary_cat" aria-label="카테고리 필터"><option value="">전체 분류</option></select>
+      <label class="check"><input id="glossary_no_inf" type="checkbox"> 추측 제외</label>
+    </div>
+    <div id="glossary_meta" class="glossary-meta" role="status"></div>
+    <div id="glossary_list" class="glossary-list"></div>
   </section>
 </main>
 <section id="editor" hidden aria-label="배열 편집"></section>

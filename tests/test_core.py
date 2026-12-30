@@ -256,6 +256,44 @@ class FormatTests(unittest.TestCase):
         self.assertIn("smile", core.organize("smile", p, {"exclude": "body/face"}).text)
         self.assertEqual(core.organize("smile", p, {"exclude": "body/face", "match_secondary": True}).text, "")
 
+    def test_keep_default_weight_comfyui_and_nai(self):
+        # 기본값(False)에서는 1.0 명시 가중치를 벗긴다
+        self.assertEqual(run("(smile:1.0), 1girl", line_per_section=False).text, "1girl, smile")
+        self.assertEqual(run("1.0::smile ::, 1girl", input_dialect="nai", line_per_section=False).text, "1girl, smile")
+
+        # keep_default_weight=True: 명시된 1.0 / 1 가중치만 항상 1.0 형식으로 보존한다
+        r_comfy = run("(smile:1.0), (blush:1), 1girl", line_per_section=False, keep_default_weight=True)
+        self.assertEqual(r_comfy.text, "1girl, (smile:1.0), (blush:1.0)")
+        weights = {t["text"]: t.get("weight") for t in r_comfy.report["tokens"]}
+        self.assertEqual(weights, {"smile": 1.0, "blush": 1.0, "1girl": None})
+
+        r_nai = run("1.0::smile ::, 1::blush ::, {[1girl]}", input_dialect="nai", line_per_section=False,
+                    keep_default_weight=True)
+        # {[1girl]} 상쇄 1.0은 명시 숫자 가중치가 아니므로 일반 태그로 해제된다
+        self.assertEqual(r_nai.text, "1girl, 1.0::smile ::, 1.0::blush ::")
+
+        # 문법 변환(nai ↔ comfyui) 시에도 대응하는 1.0 가중치 표기를 유지한다
+        self.assertEqual(
+            run("1.0::smile ::, 1girl", input_dialect="nai", output_dialect="comfyui",
+                line_per_section=False, keep_default_weight=True).text,
+            "1girl, (smile:1.0)",
+        )
+        self.assertEqual(
+            run("(smile:1.0), 1girl", input_dialect="comfyui", output_dialect="nai",
+                line_per_section=False, keep_default_weight=True).text,
+            "1girl, 1.0::smile ::",
+        )
+
+        # 중복 제거 시 뒤쪽 토큰에만 1.0이 명시돼 있어도 보존한다
+        self.assertEqual(
+            run("smile, (smile:1.0)", line_per_section=False, keep_default_weight=True).text,
+            "(smile:1.0)",
+        )
+        self.assertEqual(
+            run("smile, 1.0::smile ::", input_dialect="nai", line_per_section=False, keep_default_weight=True).text,
+            "1.0::smile ::",
+        )
+
 
 class OptionTests(unittest.TestCase):
     def test_invalid_options(self):

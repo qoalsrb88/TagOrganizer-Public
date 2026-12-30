@@ -5,8 +5,10 @@ import { ArrangementEditor, el, field, openDialog, textArea, textInput } from ".
 import { glyph } from "../editor/glyphs.js";
 import { Model, formatGuessRule, gazeToggle, parseGuessRules, poseToggle, splitItems, viewToggle } from "../editor/model.js";
 import { QuickStage, stageCovers } from "../editor/stage.js";
+import { attachWeightShortcut } from "../editor/weight_input.js";
 import { arrangementFromLayout, compileGuessRules, evaluateGuessPattern, normalizeKey, organize, palette, suggestSimilar, warningText } from "../engine/core.js";
-import { LOCAL_DICT_KEY, formatLocalDictCsv, formatLocalDictJson, listPresets, loadBasePack, loadBoxSettings, loadImported, loadLocalDict, loadMasters, loadMasterOverrides, loadSettings, putImported, saveBoxSetting, saveLocalDict, saveMasters } from "../engine/store.js";
+import { searchGlossary } from "../engine/glossary.js";
+import { LOCAL_DICT_KEY, formatLocalDictCsv, formatLocalDictJson, listPresets, loadBasePack, loadBoxSettings, loadGlossary, loadImported, loadLocalDict, loadMasters, loadMasterOverrides, loadSettings, putImported, saveBoxSetting, saveLocalDict, saveMasters } from "../engine/store.js";
 import { boxGroup, boxSettings, fieldText, masterDrift, masterOverrides, masterWouldOverwrite, optionsFor, sameLines, sourceText, tidyMasters } from "../engine/text.js";
 
 const HOSTNAME = "novelai.net";
@@ -34,6 +36,7 @@ const $ = (id) => document.getElementById(id);
 let basePack = null;
 let localDict = { custom_tags: [], guess: [], no_head: [] };
 let pack = null;
+let glossaryPack = null;
 let quick = { framing: [], view: [], gaze: [], pose: [] };
 let chipPalette = { quick, gaze_conflicts: {}, pose_conflicts: {}, view_conflicts: {}, view_lift: [], gaze_grid: [], pose_groups: [] };
 let settings = null;
@@ -122,20 +125,122 @@ function renderMaster(box, output = "") {
 
 function renderTabs(box) {
   const hasMaster = Boolean(masterFor(box)?.on);
+  const hasGlossary = Boolean(glossaryPack);
   if (view === "master" && !hasMaster) view = "chips";
-  const showEditor = editing && view !== "master";
+  if (view === "glossary" && !hasGlossary) view = "chips";
+  const showEditor = editing && view !== "master" && view !== "glossary";
   $("editor").hidden = !showEditor;
   $("preview").hidden = showEditor;
-  $("views").hidden = editing && !hasMaster;
+  $("views").hidden = editing && !hasMaster && !hasGlossary;
   $("show_chips").textContent = editing ? "배열" : "색 미리보기";
   $("show_text").hidden = editing;
   $("show_master").hidden = !hasMaster;
+  $("show_glossary").hidden = !hasGlossary;
   $("show_chips").setAttribute("aria-pressed", String(showEditor || view === "chips"));
   $("show_text").setAttribute("aria-pressed", String(!editing && view === "text"));
   $("show_master").setAttribute("aria-pressed", String(view === "master"));
+  $("show_glossary").setAttribute("aria-pressed", String(view === "glossary"));
   $("chips").hidden = view !== "chips";
   $("text").hidden = view !== "text";
   $("master_body").hidden = view !== "master";
+  $("glossary_body").hidden = view !== "glossary";
+}
+
+function fillGlossaryCategories() {
+  const sel = $("glossary_cat");
+  const opts = [new Option("전체 분류", "")];
+  for (const c of pack?.taxonomy?.categories || []) {
+    const label = c.label ?? c.id;
+    opts.push(new Option(label, c.id));
+    for (const s of c.subs || []) {
+      opts.push(new Option(`  ${label} → ${s.label ?? s.id}`, `${c.id}/${s.id}`));
+    }
+  }
+  sel.replaceChildren(...opts);
+}
+
+function appendTagToMaster(tag) {
+  const box = activeBox();
+  const master = masterFor(box);
+  if (!master?.on) return;
+  const cur = (master.text ?? "").trim();
+  const next = cur ? (cur.endsWith(",") ? `${cur} ${tag}` : `${cur}, ${tag}`) : tag;
+  masters[box.id] = { ...master, text: next };
+  confirmedImport = null;
+  storeMasters(box.id);
+  render();
+  setNotice(`원본에 넣었습니다: ${tag}`);
+}
+
+function renderGlossary() {
+  if (!glossaryPack) return;
+  const query = $("glossary_q").value;
+  const category = $("glossary_cat").value;
+  const excludeInference = $("glossary_no_inf").checked;
+  const hits = searchGlossary(query, pack, glossaryPack, {
+    category,
+    maxRating: settings?.max_rating || "e",
+    excludeInference,
+    limit: 50,
+  });
+  const total = Object.keys(glossaryPack.entries || {}).length;
+  $("glossary_meta").textContent = query.trim() || category
+    ? `${hits.length}건 표시 (최대 50건 · 전체 사전 ${total.toLocaleString()}개)`
+    : `사용량 상위 ${hits.length}건 (전체 사전 ${total.toLocaleString()}개 — 검색어를 입력하거나 분류를 고르세요)`;
+  const canInsert = Boolean(masterFor(activeBox())?.on);
+  const cards = hits.map((h) => {
+    const item = document.createElement("div");
+    item.className = "glossary-item";
+    item.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(h.display);
+        setNotice(`복사했습니다: ${h.display}`);
+      } catch (e) {
+        setNotice(`복사하지 못했습니다: ${e.message}`, true);
+      }
+    });
+    const head = document.createElement("div");
+    head.className = "glossary-head";
+    if (h.ko) head.append(span("glossary-title", h.ko));
+    head.append(span("glossary-tag", h.display));
+    if (h.count) head.append(span("glossary-count", h.count.toLocaleString()));
+    if (h.category_label) head.append(span("glossary-badge", h.category_label));
+    if (h.inference) head.append(span("glossary-badge warn", "추측"));
+    item.append(head);
+    if (h.desc) item.append(span("glossary-desc", h.desc));
+    const foot = document.createElement("div");
+    foot.className = "glossary-foot";
+    foot.append(span("glossary-kw", h.kw.length ? `키워드: ${h.kw.join(", ")}` : ""));
+    const actions = document.createElement("div");
+    actions.className = "glossary-actions";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.textContent = "복사";
+    copyBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(h.display);
+        setNotice(`복사했습니다: ${h.display}`);
+      } catch (err) {
+        setNotice(`복사하지 못했습니다: ${err.message}`, true);
+      }
+    });
+    actions.append(copyBtn);
+    if (canInsert) {
+      const insertBtn = document.createElement("button");
+      insertBtn.type = "button";
+      insertBtn.textContent = "원본에 넣기";
+      insertBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        appendTagToMaster(h.display);
+      });
+      actions.append(insertBtn);
+    }
+    foot.append(actions);
+    item.append(foot);
+    return item;
+  });
+  $("glossary_list").replaceChildren(...cards);
 }
 
 // 입력창 글을 원본으로. 보관한 원본과 다르면 한 번 더 눌러야 바꾼다(풀버전 원본을 실수로 덮지 않게).
@@ -939,8 +1044,12 @@ function changeBoxSetting(patch) {
 function showView(name) {
   view = name;
   renderTabs(activeBox());
-  if (editing && name !== "master") editor.refresh();
+  if (editing && name !== "master" && name !== "glossary") editor.refresh();
   if (name === "master") $("master_text").focus();
+  if (name === "glossary") {
+    renderGlossary();
+    $("glossary_q").focus();
+  }
 }
 
 // ─── 배열 편집 ───────────────────────────────────────────────────
@@ -1231,6 +1340,11 @@ $("master_text").addEventListener("input", () => {
   render();
 });
 $("master_text").addEventListener("change", flushMasters);
+attachWeightShortcut($("master_text"), () => {
+  const out = settings?.output || "auto";
+  const mode = out === "comfyui" || out === "anima" ? "webui" : out === "nai" ? "novelai" : "auto";
+  return { mode, fallbackMode: "novelai", keepDefaultWeight: Boolean(settings?.keep_default_weight) };
+});
 $("master_import").addEventListener("click", () => importMaster(activeBox()));
 addEventListener("pagehide", flushMasters);
 document.addEventListener("visibilitychange", () => {
@@ -1239,6 +1353,14 @@ document.addEventListener("visibilitychange", () => {
 $("show_chips").addEventListener("click", () => showView("chips"));
 $("show_text").addEventListener("click", () => showView("text"));
 $("show_master").addEventListener("click", () => showView("master"));
+$("show_glossary").addEventListener("click", () => showView("glossary"));
+let glossaryTimer = 0;
+$("glossary_q").addEventListener("input", () => {
+  clearTimeout(glossaryTimer);
+  glossaryTimer = setTimeout(renderGlossary, 80);
+});
+$("glossary_cat").addEventListener("change", renderGlossary);
+$("glossary_no_inf").addEventListener("change", renderGlossary);
 $("apply").addEventListener("click", async () => {
   if (!result || result.unchanged || !result.output.trim() || pendingApply || generateRun) return;
   $("apply").disabled = true;
@@ -1294,8 +1416,9 @@ try {
   [settings, stored, presets, masters, localDict] = await Promise.all([loadSettings(), loadBoxSettings(), listPresets(), loadMasters(), loadLocalDict()]);
   Object.assign(overrides, await loadMasterOverrides(masters));
   fillPresets();
-  basePack = await loadBasePack();
+  [basePack, glossaryPack] = await Promise.all([loadBasePack(), loadGlossary()]);
   rebuildOverlayPack();
+  if (glossaryPack) fillGlossaryCategories();
   chipPalette = palette(pack);
   ({ quick } = chipPalette);
   const covers = stageCovers(chipPalette);

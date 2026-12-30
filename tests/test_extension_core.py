@@ -44,9 +44,9 @@ HANDWRITTEN = [
     "",
     " , ,\n",
     "smile, 1girl, shoes, upper body, hatsune miku, blue hair, 1.2::long hair ::, outdoors, {{sky}}, from side",
-    "1.1::year 2024::, 1.1::as109::, 2::a, b ::, -1::bad ::, 0.5::x::",
+    "1.1::year 2024::, 1.1::as109::, 1.0::smile ::, 1::blush ::, 2::a, b ::, -1::bad ::, 0.5::x::",
     "{{{a}}}, [[b]], {[c]}, {d, e}, {unclosed, tag",
-    "(a:1.2), ((b)), (c:.8), (d:+1.2), (e:1e-1), (f:nan), (g:inf), (h:1.0625), (i:0.0625), (j:-0.0), (k:1_0)",
+    "(a:1.2), (smile:1.0), (blush:1), ((b)), (c:.8), (d:+1.2), (e:1e-1), (f:nan), (g:inf), (h:1.0625), (i:0.0625), (j:-0.0), (k:1_0)",
     "a cat (sleeping:1.2), star_(symbol), star \\(symbol\\), (star \\(symbol\\):1.1)",
     "<lora:foo:0.8> 1girl, embedding:bar, __hair__, __haircolor__ hair, {red|blue} eyes, {2$$a|b}, text:hello",
     "1girl // 주석, 이어짐\nsmile, .hack//sign, sp//dr // 뒤 주석\n// 맨 앞 주석\nhttps://example.com",
@@ -90,6 +90,10 @@ OPTIONS: List[Dict[str, Any]] = [
     {"pose": "kneeling, leaning forward", "framing": "close-up", "rules": "report"},
     {"pose": "sitting", "rules": {"framing": "off"}, "view": "from side"},
     {"pose": "all fours", "max_rating": "g"},
+    {"keep_default_weight": True},
+    {"input_dialect": "nai", "keep_default_weight": True},
+    {"input_dialect": "nai", "output_dialect": "comfyui", "keep_default_weight": True},
+    {"input_dialect": "comfyui", "output_dialect": "nai", "keep_default_weight": True},
 ]
 
 INVALID_OPTIONS: List[Dict[str, Any]] = [

@@ -365,6 +365,7 @@ const OPTION_DEFAULTS = {
   gaze: "",
   pose: "",
   guess: false,
+  keep_default_weight: false,
 };
 
 function coerceOptions(value) {
@@ -426,7 +427,7 @@ function validateOptions(opts, pack) {
 
 function makeToken(fields) {
   return {
-    text: "", weight: 1.0, verbatim: null, kind: "tag", opaque: false, prefix: "", core: "", key: "", info: null,
+    text: "", weight: 1.0, explicit_weight: false, verbatim: null, kind: "tag", opaque: false, prefix: "", core: "", key: "", info: null,
     alias_of: "", primary: "", removed: "", flagged: "", section: "", chunk: 0, order: 0, guess: "", injected: "",
     warning: "", slot: -1, member: 0, index: 0, ...fields,
   };
@@ -589,23 +590,25 @@ function comfyGroups(s) {
   return result;
 }
 
-function comfyWeights(s, weight = 1.0, grouped = false) {
+function comfyWeights(s, weight = 1.0, grouped = false, explicit = false) {
   const out = [];
   for (const x of comfyGroups(s)) {
     if (x.length >= 2 && x[0] === "(" && x.at(-1) === ")") {
       let inner = x.slice(1, -1);
       let w = weight * 1.1;
+      let exp = explicit;
       const colon = inner.lastIndexOf(":");
       if (colon > 0) {
         const parsed = pyFloat(inner.slice(colon + 1));
         if (parsed !== null) {
           w = parsed;
           inner = inner.slice(0, colon);
+          exp = true;
         }
       }
-      out.push(...comfyWeights(inner, w, true));
+      out.push(...comfyWeights(inner, w, true, exp));
     } else {
-      out.push([x, weight, grouped]);
+      out.push([x, weight, grouped, explicit]);
     }
   }
   return out;
@@ -622,7 +625,7 @@ function naiWeights(s, notes = null) {
     if (buf) {
       let w = 1.0;
       for (const [, m] of stack) w *= m;
-      out.push([buf, w, stack.length > 0]);
+      out.push([buf, w, stack.length > 0, stack.some(([kind]) => kind === "num")]);
       buf = "";
     }
   };
@@ -789,11 +792,11 @@ export function parsePrompt(text, dialect = "comfyui", pack = null, sentences = 
       continue;
     }
     const sub = [];
-    pieces.forEach(([ptext, weight], pi) => {
+    pieces.forEach(([ptext, weight, , explicit], pi) => {
       const before = sub.length;
       for (const piece of ptext.split(",")) {
         const part = strip(unescapeText(piece));
-        if (part) sub.push(makeToken({ text: part, weight }));
+        if (part) sub.push(makeToken({ text: part, weight, explicit_weight: explicit }));
       }
       if (notes.has(pi) && sub.length > before) sub.at(-1).warning = notes.get(pi);
     });
@@ -932,12 +935,17 @@ function classify(tokens, pack, opts) {
 }
 
 function dedupe(tokens) {
-  const seen = new Set();
+  const seen = new Map();
   for (const t of tokens) {
     if (t.kind === "special" || t.kind === "comment") continue;
     const ident = t.kind === "tag" ? `${t.prefix}\0${t.key}` : `?\0${strip(t.text).toLowerCase()}`;
-    if (seen.has(ident)) t.removed = "duplicate";
-    else seen.add(ident);
+    if (seen.has(ident)) {
+      t.removed = "duplicate";
+      const kept = seen.get(ident);
+      if (t.explicit_weight && Math.abs(kept.weight - 1.0) <= 1e-9) kept.explicit_weight = true;
+    } else {
+      seen.set(ident, t);
+    }
   }
 }
 
@@ -1525,6 +1533,10 @@ function formatToken(t, opts, outDialect) {
     if (outDialect === "nai") return naiEmphasis(body, t.weight);
     return `(${body}:${fmtWeight(t.weight)})`;
   }
+  if (opts.keep_default_weight && t.explicit_weight) {
+    if (outDialect === "nai") return `1.0::${body} ::`;
+    return `(${body}:1.0)`;
+  }
   return body;
 }
 
@@ -1894,7 +1906,9 @@ function makeReport(tokens, pack, opts, outDialect, detected) {
       if (t.info.db) row.db = t.info.db;
       if (t.info.site) row.site = t.info.site;
     }
-    if (Math.abs(t.weight - 1.0) > 1e-9) row.weight = Number(fixed(t.weight, 4));
+    if (Math.abs(t.weight - 1.0) > 1e-9 || (opts.keep_default_weight && t.explicit_weight)) {
+      row.weight = Number(fixed(t.weight, 4));
+    }
     for (const name of ["prefix", "alias_of", "removed", "flagged", "guess", "injected", "warning"]) {
       if (t[name]) row[name] = t[name];
     }

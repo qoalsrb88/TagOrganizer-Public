@@ -416,6 +416,7 @@ class Options:
     gaze: str = ""                      # 시선 덮어쓰기: action/gaze 태그(쉼표로 여럿). 크롭·시점이 막는 태그는 넣지 않는다
     pose: str = ""                      # 포즈 덮어쓰기: action/posture 태그(쉼표로 여럿). 크롭이 막는 태그는 넣지 않는다
     guess: bool = False                 # 팩에 없는 토큰의 분류를 패턴·끝말로 추정한다(임시 편입)
+    keep_default_weight: bool = False   # 원문에 명시된 1.0 가중치(1.0::x ::, (x:1.0))를 벗기지 않고 보존한다
 
     @classmethod
     def coerce(cls, value: Any) -> "Options":
@@ -486,6 +487,7 @@ class Options:
 class Token:
     text: str                      # 가중치를 뗀 본문(이스케이프 해제)
     weight: float = 1.0
+    explicit_weight: bool = False  # 원문에 숫자 가중치(1.0::x ::, (x:1.0) 등)가 명시됐는지 여부
     verbatim: Optional[str] = None  # 입력에 적힌 그대로(혼자인 세그먼트일 때만)
     kind: str = "tag"              # tag / unknown / special / comment(// 주석) / natural(마침표로 끝나는 문장)
     opaque: bool = False           # 해석하지 않고 통째로 보존(문장 중간 강조 등)
@@ -694,33 +696,36 @@ def _comfy_groups(s: str) -> List[str]:
     return result
 
 
-def _comfy_weights(s: str, weight: float = 1.0, grouped: bool = False) -> List[Tuple[str, float, bool]]:
+def _comfy_weights(s: str, weight: float = 1.0, grouped: bool = False,
+                   explicit: bool = False) -> List[Tuple[str, float, bool, bool]]:
     """ComfyUI token_weights 와 같은 규칙: 맨괄호 ×1.1, (x:w)는 w로 바꾼다."""
-    out: List[Tuple[str, float, bool]] = []
+    out: List[Tuple[str, float, bool, bool]] = []
     for x in _comfy_groups(s):
         if len(x) >= 2 and x[0] == "(" and x[-1] == ")":
             inner = x[1:-1]
             w = weight * 1.1
+            exp = explicit
             colon = inner.rfind(":")
             if colon > 0:
                 try:
                     w = float(inner[colon + 1:])
                     inner = inner[:colon]
+                    exp = True
                 except ValueError:
                     pass
-            out += _comfy_weights(inner, w, True)
+            out += _comfy_weights(inner, w, True, exp)
         else:
-            out.append((x, weight, grouped))
+            out.append((x, weight, grouped, explicit))
     return out
 
 
-def _nai_weights(s: str, notes: Optional[Dict[int, str]] = None) -> List[Tuple[str, float, bool]]:
+def _nai_weights(s: str, notes: Optional[Dict[int, str]] = None) -> List[Tuple[str, float, bool, bool]]:
     """NovelAI: {x} ×1.05, [x] ÷1.05, 1.2::x:: 숫자 강조. 괄호 ()는 글자 그대로.
 
     숫자로 끝나는 태그를 빈칸 없이 닫으면(`as109::`, `year 2024::`) 닫기로 읽고, NAI 는 그 숫자를 가중치로 읽는다는
     것을 notes[조각 번호] = "nai_number:<숫자>" 로 남긴다(출력은 `1.1::as109 ::` 처럼 띄운다).
     """
-    out: List[Tuple[str, float, bool]] = []
+    out: List[Tuple[str, float, bool, bool]] = []
     stack: List[Tuple[str, float]] = []
     buf: List[str] = []
 
@@ -729,7 +734,7 @@ def _nai_weights(s: str, notes: Optional[Dict[int, str]] = None) -> List[Tuple[s
             w = 1.0
             for _, m in stack:
                 w *= m
-            out.append(("".join(buf), w, bool(stack)))
+            out.append(("".join(buf), w, bool(stack), any(kind == "num" for kind, _ in stack)))
             buf.clear()
 
     def note(number: str) -> None:
@@ -895,19 +900,19 @@ def parse_prompt(text: str, dialect: str = "comfyui", pack: Optional[TagPack] = 
                 continue
         notes: Dict[int, str] = {}
         pieces = _nai_weights(seg, notes) if dialect == "nai" else _comfy_weights(seg)
-        grouped = any(g for _, _, g in pieces)
-        plain = any(p.strip() for p, _, g in pieces if not g)
+        grouped = any(g for _, _, g, _ in pieces)
+        plain = any(p.strip() for p, _, g, _ in pieces if not g)
         if grouped and plain:
             # 문장 중간 강조(예: "a cat (sleeping:1.2)")는 해석하지 않고 그대로 둔다
             tokens.append(Token(text=_unescape(seg), verbatim=raw, kind="unknown", opaque=True))
             continue
         sub: List[Token] = []
-        for pi, (ptext, weight, _) in enumerate(pieces):
+        for pi, (ptext, weight, _, explicit) in enumerate(pieces):
             before = len(sub)
             for part in ptext.split(","):
                 part = _unescape(part).strip()
                 if part:
-                    sub.append(Token(text=part, weight=weight))
+                    sub.append(Token(text=part, weight=weight, explicit_weight=explicit))
             if pi in notes and len(sub) > before:
                 sub[-1].warning = notes[pi]
         if len(sub) == 1 and not grouped:
@@ -1058,15 +1063,17 @@ def _classify(tokens: List[Token], pack: TagPack, opts: Options) -> None:
 
 
 def _dedupe(tokens: List[Token]) -> None:
-    seen: Set[Tuple[str, str]] = set()
+    seen: Dict[Tuple[str, str], Token] = {}
     for t in tokens:
         if t.kind in ("special", "comment"):
             continue
         ident = (t.prefix, t.key) if t.kind == "tag" else ("?", t.text.strip().lower())
         if ident in seen:
             t.removed = "duplicate"
+            if t.explicit_weight and abs(seen[ident].weight - 1.0) <= 1e-9:
+                seen[ident].explicit_weight = True
         else:
-            seen.add(ident)
+            seen[ident] = t
 
 
 # ─── 추정(guess) ─────────────────────────────────────────────────
@@ -1730,6 +1737,10 @@ def _format_token(t: Token, opts: Options, out_dialect: str) -> str:
         if out_dialect == "nai":
             return _nai_emphasis(body, t.weight)
         return f"({body}:{_fmt_weight(t.weight)})"
+    if opts.keep_default_weight and t.explicit_weight:
+        if out_dialect == "nai":
+            return f"1.0::{body} ::"
+        return f"({body}:1.0)"
     return body
 
 
@@ -2145,7 +2156,7 @@ def _report(tokens: List[Token], pack: TagPack, opts: Options, out_dialect: str,
                 row["db"] = t.info.db
             if t.info.site:
                 row["site"] = t.info.site
-        if abs(t.weight - 1.0) > 1e-9:
+        if abs(t.weight - 1.0) > 1e-9 or (opts.keep_default_weight and t.explicit_weight):
             row["weight"] = round(t.weight, 4)
         for name in ("prefix", "alias_of", "removed", "flagged", "guess", "injected", "warning"):
             if getattr(t, name):

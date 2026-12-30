@@ -21,6 +21,7 @@ EXTENSION = ROOT / "extension"
 DATA_REL = "data"
 PACK_NAME = "tagpack.json.gz"
 CATALOG_NAME = "catalog.json"
+GLOSSARY_NAME = "glossary.json.gz"
 ZIP_SKIP_DIRS = frozenset({"__pycache__"})
 
 
@@ -61,14 +62,27 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 def write_data(pack_path: Path, extension: Path = EXTENSION, shared: Optional[Path] = None,
-               local: Optional[Path] = None) -> List[str]:
-    """extension/data 를 채우고 경고를 돌려준다. 팩이 gzip 이 아니면 압축한다."""
+               local: Optional[Path] = None, glossary_path: Optional[Path] = None) -> List[str]:
+    """extension/data 를 채우고 경고를 돌려준다. 팩이 gzip 이 아니면 압축한다.
+
+    glossary_path 가 주어지고 파일이 있으면 glossary.json.gz 를 함께 넣고,
+    None(--no-local)이면 기존 로컬 사전이 남지 않도록 정리한다(공개 배포 라이선스 보호).
+    """
     pack = core.load_pack(str(pack_path))
     catalog, warnings = build_catalog(pack, shared if shared is not None else ROOT / "data" / "arrangements", local)
     target = extension / DATA_REL
     target.mkdir(parents=True, exist_ok=True)
     raw = pack_path.read_bytes()
     _atomic_write(target / PACK_NAME, raw if raw[:2] == b"\x1f\x8b" else gzip.compress(raw, 9))
+    glossary_dest = target / GLOSSARY_NAME
+    has_glossary = False
+    if glossary_path is not None and glossary_path.is_file():
+        graw = glossary_path.read_bytes()
+        _atomic_write(glossary_dest, graw if graw[:2] == b"\x1f\x8b" else gzip.compress(graw, 9))
+        has_glossary = True
+    elif glossary_dest.exists():
+        glossary_dest.unlink()
+    catalog["has_glossary"] = has_glossary
     _atomic_write(target / CATALOG_NAME, json.dumps(catalog, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     return warnings
 

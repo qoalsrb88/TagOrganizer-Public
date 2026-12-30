@@ -56,7 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bmk_tag_organizer_core as core  # noqa: E402
 from gui import arrangement  # noqa: E402  (Qt 없음)
-from tools import api_batch, batch, builder, calibration, e621, evidence, extension, extra, fix, importer, lint, review, stats, sync, tagcomplete, tagdb  # noqa: E402,E501
+from tools import api_batch, batch, builder, calibration, e621, evidence, extension, extra, fix, glossary, importer, lint, review, stats, sync, tagcomplete, tagdb  # noqa: E402,E501
 
 WORK = tagdb.ROOT / "work"
 EVIDENCE_CACHE = WORK / "evidence" / "evidence.json"   # Danbooru 증거 캐시(git 제외, 다시 받을 수 있음)
@@ -141,6 +141,7 @@ def _cmd_organize(args: argparse.Namespace) -> int:
             dedupe=not args.no_dedupe, resolve_aliases=not args.keep_aliases, order=args.order,
             arrangement=Path(args.arrangement).read_text(encoding="utf-8-sig") if args.arrangement else None,
             framing=args.framing or "", view=args.view or "", gaze=args.gaze or "", pose=args.pose or "", guess=args.guess,
+            keep_default_weight=args.keep_default_weight,
             dialect_priority=args.priority or "", comments=args.comments, sentences=not args.no_sentences,
         )
         result = core.organize(_read_input(args), pack, options)
@@ -169,17 +170,108 @@ def _cmd_organize(args: argparse.Namespace) -> int:
 
 def _cmd_lookup(args: argparse.Namespace) -> int:
     pack = core.load_pack(args.pack)
+    gl = glossary.load_glossary_pack(Path(args.glossary) if getattr(args, "glossary", None) else None)
+    entries = (gl or {}).get("entries") or {}
     for tag in args.tags:
         key = core.normalize_key(tag, pack.kaomoji)
         info, via_alias = pack.resolve(key)
         if info is None:
-            print(f"{tag}: 없음")
+            entry = entries.get(key)
+            if entry:
+                inf = " [추측]" if entry.get("inference") else ""
+                print(f"{tag}: 팩에 없음 · 사전={entry.get('ko') or '-'}{inf}")
+                if entry.get("desc"):
+                    print(f"  설명: {entry['desc']}")
+                if entry.get("kw"):
+                    print(f"  키워드: {', '.join(entry['kw'])}")
+            else:
+                print(f"{tag}: 없음")
             continue
         alias = f" (별칭 → {info.key})" if via_alias else ""
         print(f"{tag}{alias}: {info.primary} · rating={info.rating or '-'} · type={info.type} · "
               f"count={info.count:,} · status={info.status or '-'} · regions={'|'.join(info.regions) or '-'}"
               f" · identity={int(info.identity)}" + (f" · db={info.db}" if info.db else "")
               + (f" · site={info.site}" if info.site else ""))
+        entry = entries.get(info.key)
+        if entry:
+            inf = " [추측]" if entry.get("inference") else ""
+            if entry.get("ko"):
+                print(f"  사전: {entry['ko']}{inf}")
+            if entry.get("desc"):
+                print(f"  설명: {entry['desc']}")
+            if entry.get("kw"):
+                print(f"  키워드: {', '.join(entry['kw'])}")
+    return 0
+
+
+def _cmd_glossary_import(args: argparse.Namespace) -> int:
+    csv_path = Path(args.csv)
+    if not csv_path.is_file():
+        print(f"CSV 파일이 없습니다: {csv_path}", file=sys.stderr)
+        return 1
+    pack = None
+    pack_path = Path(args.pack) if args.pack else tagdb.PACK_PATH
+    if pack_path.is_file():
+        pack = core.load_pack(str(pack_path))
+    res = glossary.import_autocomplete_csv(
+        csv_path, pack, min_count=args.min_count, general_only=args.general_only,
+    )
+    st = res["stats"]
+    print(f"사전 임포트 완료: 원본 {st['total_rows']:,}행 → 채택 {st['kept']:,}개 "
+          f"(사용량 제외 {st['skipped_count']:,} · 카테고리 제외 {st['skipped_category']:,} · 추측 {st['inference']:,})")
+    print(f"3계층 병합 총 {res['total']:,}개 · {res['size'] / 1e6:.2f} MB → {res['out']}")
+    return 0
+
+
+def _cmd_glossary_stats(args: argparse.Namespace) -> int:
+    gl = glossary.load_glossary_pack(Path(args.glossary) if args.glossary else None)
+    if gl is None:
+        print(f"사전 팩이 없습니다({glossary.GLOSSARY_PACK_PATH}). 먼저 `python tagorg.py glossary import <csv>` 를 실행하세요.")
+        return 1
+    entries = gl.get("entries") or {}
+    inf = sum(1 for v in entries.values() if v.get("inference"))
+    kw = sum(1 for v in entries.values() if v.get("kw"))
+    print(f"사전 팩: 총 {len(entries):,}개 · 키워드 보유 {kw:,}개 · 추측 표기 {inf:,}개")
+    pack_path = Path(args.pack) if args.pack else tagdb.PACK_PATH
+    if pack_path.is_file():
+        pack = core.load_pack(str(pack_path))
+        matched = sum(1 for k in entries if pack.get(k) is not None)
+        print(f"태그 팩 매칭: {matched:,} / {len(entries):,} ({matched / max(len(entries), 1) * 100:.1f}%)")
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    pack_path = Path(args.pack) if args.pack else tagdb.PACK_PATH
+    pack = core.load_pack(str(pack_path)) if pack_path.is_file() else None
+    gl = glossary.load_glossary_pack(Path(args.glossary) if args.glossary else None)
+    if gl is None and pack is None:
+        print("팩과 사전이 모두 없습니다. `build` 또는 `glossary import` 를 먼저 실행하세요.", file=sys.stderr)
+        return 1
+    hits = glossary.search_glossary(
+        args.query or "",
+        pack,
+        gl,
+        category=args.category or "",
+        max_rating=args.max_rating,
+        exclude_inference=args.no_inference,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(hits, ensure_ascii=False, indent=2))
+        return 0
+    if not hits:
+        print("검색 결과가 없습니다.")
+        return 0
+    for h in hits:
+        inf = " [추측]" if h["inference"] else ""
+        head = f"{h['ko']} ({h['display']}, {h['count']:,}){inf}" if h["ko"] else f"{h['display']} ({h['count']:,})"
+        print(f"■ {head}")
+        if h["category_label"]:
+            print(f"  분류: {h['category_label']}")
+        if h["desc"]:
+            print(f"  설명: {h['desc']}")
+        if h["kw"]:
+            print(f"  키워드: {', '.join(h['kw'])}")
     return 0
 
 
@@ -597,7 +689,13 @@ def _cmd_export_tagcomplete(args: argparse.Namespace) -> int:
         for err in e.errors[:20]:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    rows = tagcomplete.rows_for(pack, rows_all, args.db, args.include_etc, args.include_auto, site)
+    gl = None
+    if getattr(args, "with_glossary", False):
+        gl = glossary.load_glossary_pack(Path(args.glossary) if getattr(args, "glossary", None) else None)
+        if gl is None:
+            print(f"경고: 사전 팩이 없어(--with-glossary) 사전 없이 내보냅니다({glossary.GLOSSARY_PACK_PATH}).",
+                  file=sys.stderr)
+    rows = tagcomplete.rows_for(pack, rows_all, args.db, args.include_etc, args.include_auto, site, glossary=gl)
     data = tagcomplete.render(rows)
     kinds = Counter(note.rsplit(" · ", 1)[-1] for _, _, note, _ in rows)
     print(f"{len(rows):,}개 ({' · '.join(f'{k} {n:,}' for k, n in kinds.items())}) → {out}")
@@ -1104,7 +1202,8 @@ def _cmd_extension(args: argparse.Namespace) -> int:
             if code:
                 return code
         local = None if args.no_local else tagdb.ROOT / "local" / "arrangements"
-        warnings = extension.write_data(pack_path, local=local)
+        glossary_path = None if args.no_local else (glossary.GLOSSARY_PACK_PATH if glossary.GLOSSARY_PACK_PATH.is_file() else None)
+        warnings = extension.write_data(pack_path, local=local, glossary_path=glossary_path)
     for w in warnings:
         print(f"경고: {w}", file=sys.stderr)
     print(f"확장 자료: {extension.EXTENSION / extension.DATA_REL}")
@@ -1235,15 +1334,42 @@ def main(argv=None) -> int:
     s.add_argument("--gaze", help='시선 덮어쓰기(쉼표로 여럿), 예: "looking back, looking at viewer"')
     s.add_argument("--pose", help='포즈 덮어쓰기(쉼표로 여럿), 예: "lying, on back" (장소 태그는 남김)')
     s.add_argument("--guess", action="store_true", help="팩에 없는 토큰의 분류를 패턴·끝말로 추정")
+    s.add_argument("--keep-default-weight", action="store_true",
+                   help="원문에 명시된 기본 가중치(1.0::tag ::, (tag:1.0))를 벗기지 않고 보존")
     s.add_argument("--json", action="store_true", help="보고서(JSON)만 출력")
     s.add_argument("-q", "--quiet", action="store_true")
     s.add_argument("--pack", help="팩 경로 (기본: build/tagpack.json.gz)")
     s.set_defaults(func=_cmd_organize)
 
-    s = sub.add_parser("lookup", help="태그 분류 조회")
+    s = sub.add_parser("lookup", help="태그 분류 조회 (로컬 사전이 있으면 한영 설명·키워드 함께 표시)")
     s.add_argument("tags", nargs="+")
     s.add_argument("--pack")
+    s.add_argument("--glossary", help="사전 팩 경로 (기본: local/glossary.json.gz)")
     s.set_defaults(func=_cmd_lookup)
+
+    s = sub.add_parser("search", help="한영 태그 사전 검색 (영어·한글명·키워드·설명문)")
+    s.add_argument("query", nargs="?", default="", help="검색어 (생략 시 카테고리별 사용량 순 탐색)")
+    s.add_argument("--category", help="정본 taxonomy 카테고리 필터 (예: action, action/physical)")
+    s.add_argument("--max-rating", default="e", choices=core.RATINGS)
+    s.add_argument("--no-inference", action="store_true", help="추측(Inference) 표기 항목 제외")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+    s.add_argument("--pack", help="팩 경로 (기본: build/tagpack.json.gz)")
+    s.add_argument("--glossary", help="사전 팩 경로 (기본: local/glossary.json.gz)")
+    s.set_defaults(func=_cmd_search)
+
+    s = sub.add_parser("glossary", help="로컬 한영 태그 사전 관리(임포트·통계)")
+    gsub = s.add_subparsers(dest="glossary_cmd", required=True)
+    g = gsub.add_parser("import", help="외부 autocomplete.csv 를 local/glossary 로 임포트하고 팩 빌드")
+    g.add_argument("csv", help="외부 autocomplete.csv 경로")
+    g.add_argument("--min-count", type=int, default=0, help="최소 사용 작품 수 필터 (기본 0 = 전체)")
+    g.add_argument("--general-only", action="store_true", help="일반(0)·메타(5) 태그만 포함")
+    g.add_argument("--pack", help="분류·사용량 대조용 태그 팩 경로")
+    g.set_defaults(func=_cmd_glossary_import)
+    g = gsub.add_parser("stats", help="로컬 사전 팩 통계")
+    g.add_argument("--pack")
+    g.add_argument("--glossary")
+    g.set_defaults(func=_cmd_glossary_stats)
 
     s = sub.add_parser("batch", help="LLM 배치 분류 (내보내기·반영)")
     bsub = s.add_subparsers(dest="batch_cmd", required=True)
@@ -1367,6 +1493,8 @@ def main(argv=None) -> int:
     x.add_argument("--db", nargs="+", help="넣을 DB·원본(e621 = e621.csv 에 분류한 태그) (기본 전부)")
     x.add_argument("--include-etc", action="store_true", help="보류(etc) 행도 넣음")
     x.add_argument("--include-auto", action="store_true", help="종류로 자동 분류한 행(폐기된 캐릭터·작가 등)도 넣음")
+    x.add_argument("--with-glossary", action="store_true", help="로컬 사전(local/glossary.json.gz)의 한글명·키워드를 메모/별칭에 포함")
+    x.add_argument("--glossary", help="사전 팩 경로 (기본: local/glossary.json.gz)")
     x.add_argument("--force", action="store_true",
                    help="이 도구가 쓴 파일이 아니어도(손으로 관리하던 파일) 백업하고 덮어씀")
     x.add_argument("--dry-run", action="store_true", help="무엇을 쓸지 보고 쓰지 않음")

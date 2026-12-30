@@ -14,6 +14,7 @@ export const LOCAL_DICT_FORMAT = "tagorg-local-dict";
 
 let basePackPromise = null;
 let catalogPromise = null;
+let glossaryPromise = null;
 
 async function readDataFile(name) {
   const response = await fetch(chrome.runtime.getURL(`data/${name}`));
@@ -99,6 +100,22 @@ export function loadCatalog() {
     throw e;
   });
   return catalogPromise;
+}
+
+export function loadGlossary() {
+  glossaryPromise ||= (async () => {
+    try {
+      const catalog = await loadCatalog();
+      if (catalog.has_glossary === false) return null;
+      const response = await fetch(chrome.runtime.getURL("data/glossary.json.gz"));
+      if (!response.ok) return null;
+      const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+      return await new Response(stream).json();
+    } catch {
+      return null;
+    }
+  })();
+  return glossaryPromise;
 }
 
 export async function loadSettings() {

@@ -42,7 +42,8 @@ def export_name(display: str) -> str:
 
 def rows_for(pack: Mapping[str, Any], extra: Sequence[Mapping[str, str]], dbs: Optional[Sequence[str]] = None,
              include_etc: bool = False, include_auto: bool = False,
-             site: Optional[Site] = None) -> List[Tuple[str, int, str, str]]:
+             site: Optional[Site] = None,
+             glossary: Optional[Mapping[str, Any]] = None) -> List[Tuple[str, int, str, str]]:
     """(이름, 종류, 메모, 별칭) — DB 순서 → 파일 안 순서, 그 뒤에 두 번째 원본(e621)의 분류 파일 행(이름순).
     보류(etc)·미분류는 include_etc, 종류로 자동 분류한 행(폐기된 캐릭터·작가 등 status auto)은 include_auto 일 때만.
 
@@ -59,6 +60,7 @@ def rows_for(pack: Mapping[str, Any], extra: Sequence[Mapping[str, str]], dbs: O
     aliases_of = {}
     for r in extra:
         aliases_of[(r.get("db"), r.get("name"))] = split_list(r.get("aliases"))
+    glossary_entries = (glossary or {}).get("entries") or {}
     out = []
 
     def add(info: core.TagInfo, label: str, aliases: Sequence[str] = ()) -> None:
@@ -66,10 +68,18 @@ def rows_for(pack: Mapping[str, Any], extra: Sequence[Mapping[str, str]], dbs: O
             return
         if info.primary == "etc" and not include_etc:
             return
-        note = " · ".join(x for x in (labels.get(info.primary, "보류" if info.primary == "etc" else info.primary),
-                                      label) if x)
-        out.append((export_name(info.display), category(info.primary), note,
-                    ",".join(export_name(a) for a in aliases)))
+        g = glossary_entries.get(info.key) or {}
+        ko = str(g.get("ko") or "").strip()
+        note_parts = [labels.get(info.primary, "보류" if info.primary == "etc" else info.primary), label]
+        if ko:
+            note_parts.append(ko)
+        note = " · ".join(x for x in note_parts if x)
+        extra_aliases = [export_name(a) for a in aliases]
+        for kw in g.get("kw") or ():
+            clean_kw = str(kw).strip()
+            if clean_kw and clean_kw not in extra_aliases:
+                extra_aliases.append(clean_kw)
+        out.append((export_name(info.display), category(info.primary), note, ",".join(extra_aliases)))
 
     for db, keys in (pack.get("extra") or {}).items():
         if dbs and db not in dbs:

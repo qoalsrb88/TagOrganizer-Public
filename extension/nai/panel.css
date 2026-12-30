@@ -141,7 +141,26 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .gaze-grid .cell { display: flex; align-items: center; justify-content: center; height: 24px; padding: 0; border-radius: 6px; }
 .gaze-grid .empty { height: 24px; }
 
-#master[hidden], #master_body[hidden], #master_warning[hidden], #show_master[hidden], #show_text[hidden], #generate[hidden] { display: none; }
+#master[hidden], #master_body[hidden], #master_warning[hidden], #show_master[hidden], #show_text[hidden], #show_glossary[hidden], #glossary_body[hidden], #generate[hidden] { display: none; }
+#glossary_body { display: flex; flex-direction: column; gap: 6px; height: 100%; }
+.glossary-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.glossary-bar input[type="search"] { flex: 1 1 180px; min-width: 0; padding: 4px 8px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--field); color: var(--fg); font: inherit; }
+.glossary-bar input[type="search"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.glossary-meta { color: var(--muted); font-size: 11px; }
+.glossary-list { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.glossary-item { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); cursor: pointer; }
+.glossary-item:hover { border-color: var(--muted); }
+.glossary-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 3px; }
+.glossary-title { font-weight: 600; color: var(--fg); }
+.glossary-tag { color: var(--accent); font-family: Consolas, monospace; font-size: 12px; }
+.glossary-count { color: var(--muted); font-size: 11px; }
+.glossary-badge { padding: 0 5px; border-radius: 4px; background: var(--line); color: var(--muted); font-size: 11px; }
+.glossary-badge.warn { color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); }
+.glossary-desc { color: var(--fg); opacity: .9; font-size: 12px; line-height: 1.45; margin-bottom: 4px; }
+.glossary-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.glossary-kw { color: var(--muted); font-size: 11px; }
+.glossary-actions { display: inline-flex; gap: 4px; }
+.glossary-actions button { padding: 1px 7px; font-size: 11px; }
 #master_body { display: flex; flex-direction: column; gap: 6px; height: 100%; }
 #master_import { flex: 0 0 auto; align-self: flex-start; font-size: 12px; }
 /* NovelAI 입력창과 같은 모양. 글꼴·줄 높이·여백·색은 실제 입력창의 값을 받아 덮어쓴다(panel.js 의 applyFieldLook) */
