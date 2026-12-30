@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import bmk_tag_organizer_core as core
-from tools import batch, builder, extra, fix, lint, tagdb
+from tools import batch, builder, extra, fix, glossary, lint, tagdb
 from tools.tagdb import OVERLAY_FIELDS, SITE_FIELDS, SourceTag
 
 EXTRA_TYPE = -2         # 확장 DB 행(Entry.db 에 DB ID)
@@ -100,7 +100,8 @@ class Store:
                  committed: Optional[Callable[[], Optional[Dict[str, Dict[str, str]]]]] = None,
                  extra_dir: Optional[Path] = None,
                  site_loader: Optional[Callable[[], Optional[tagdb.Site]]] = None,
-                 site_path: Optional[Path] = None) -> None:
+                 site_path: Optional[Path] = None,
+                 glossary_path: Optional[Path] = None) -> None:
         self._loader = loader
         self.overlay_path = Path(overlay_path)
         self.extra_dir = Path(extra_dir) if extra_dir is not None else tagdb.EXTRA_DIR
@@ -110,6 +111,10 @@ class Store:
         default = site_loader is None and loader is load_files
         self._site_loader = site_loader or (tagdb.load_site if default else (lambda: None))
         self.site_path: Optional[Path] = Path(site_path) if site_path else (tagdb.E621_OVERLAY if default else None)
+        self.glossary_path: Optional[Path] = (
+            Path(glossary_path) if glossary_path is not None
+            else (glossary.GLOSSARY_PACK_PATH if loader is load_files else None)
+        )
         self.reload()
 
     # ---- 불러오기 ----
@@ -161,8 +166,36 @@ class Store:
         self.undo_stack: List[List[Change]] = []
         self._undo_site: List[bool] = []        # undo_stack 과 짝 — 그 변경이 e621.csv 인가
         self.edited: set = set()                # 이번에 연 뒤로 고친 태그(상태 표시줄용)
+        self._load_glossary()
         # 메모리의 분류가 바뀔 때마다 올라간다(미리보기 팩·통계가 다시 만들지 판단)
         self.revision = getattr(self, "revision", 0) + 1
+
+    def _load_glossary(self) -> None:
+        """로컬 한영 사전 팩(local/glossary.json.gz)을 선택적으로 읽는다. 없거나 손상되면 빈 사전."""
+        self.glossary_entries: Dict[str, Dict[str, Any]] = {}
+        self._glossary_search: Dict[str, Tuple[str, str]] = {}
+        if self.glossary_path is None:
+            return
+        try:
+            data = glossary.load_glossary_pack(self.glossary_path)
+        except (OSError, ValueError):
+            data = None
+        if not data:
+            return
+        entries = data.get("entries") or {}
+        self.glossary_entries = entries
+        for key, item in entries.items():
+            ko = str(item.get("ko") or "").strip().lower()
+            kw = " ".join(str(x).strip().lower() for x in (item.get("kw") or ()) if x)
+            if ko or kw:
+                self._glossary_search[key] = (ko, kw)
+
+    def glossary_of(self, name: str) -> Optional[Mapping[str, Any]]:
+        """태그 이름(밑줄·공백 무관)에 해당하는 로컬 한영 사전 엔트리. 없으면 None."""
+        if not self.glossary_entries or not name:
+            return None
+        key = name.replace("_", " ").strip().lower()
+        return self.glossary_entries.get(key) or self.glossary_entries.get(name.strip().lower())
 
     def _load_extra(self, rows: Sequence[Dict[str, str]], site_keys=()) -> None:
         """확장 DB 행을 DB 마다 파일 순서로 두고, 이름이 원본·overlay·앞 행과 겹치지 않는 행만 목록에 보인다
@@ -370,12 +403,34 @@ class Store:
             return True
 
         out = []
+        ko_exact: List[Entry] = []
+        has_glossary = bool(self._glossary_search)
         for e in self.entries:
-            if (text and name_needle not in e.name and space_needle not in e.name
-                    and needle not in (self.row(e.name).get("note") or "").lower()):
-                continue
+            matched_ko_exact = False
+            if text:
+                in_name = name_needle in e.name or space_needle in e.name
+                in_note = needle in (self.row(e.name).get("note") or "").lower()
+                in_glossary = False
+                if not in_name and not in_note and has_glossary:
+                    g = self._glossary_search.get(e.name.replace("_", " ").lower())
+                    if g is not None:
+                        ko_low, kw_low = g
+                        if space_needle in ko_low or space_needle in kw_low:
+                            in_glossary = True
+                            matched_ko_exact = ko_low == space_needle
+                elif has_glossary:
+                    g = self._glossary_search.get(e.name.replace("_", " ").lower())
+                    if g is not None and g[0] == space_needle:
+                        matched_ko_exact = True
+                if not (in_name or in_note or in_glossary):
+                    continue
             if e.name != exact and keep(e):
-                out.append(e)
+                if matched_ko_exact:
+                    ko_exact.append(e)
+                else:
+                    out.append(e)
+        if ko_exact:
+            out = ko_exact + out
         if exact and keep(self.by_name[exact], check_type=False):
             out.insert(0, self.by_name[exact])
         return out

@@ -43,7 +43,7 @@ class TagListPage(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(theme.SPACE[1])
         self.search = QLineEdit(clearButtonEnabled=True)
-        self.search.setPlaceholderText("찾기: 이름·별칭·메모 (공백·대문자·프롬프트 표기 그대로 써도 됨)  Ctrl+F")
+        self._update_search_placeholder()
         self._search_icon = self.search.addAction(theme.icon("search", theme.tokens()["muted"]),
                                                   QLineEdit.LeadingPosition)
         self.search.textChanged.connect(lambda _: self._search_timer.start())
@@ -128,8 +128,15 @@ class TagListPage(QWidget):
         self.sub_combo.blockSignals(False)
         self.refresh(keep=False)
 
+    def _update_search_placeholder(self) -> None:
+        if getattr(self.store, "glossary_entries", None):
+            self.search.setPlaceholderText("찾기: 이름·별칭·메모·한글명·키워드 (공백·대문자·프롬프트 표기 그대로)  Ctrl+F")
+        else:
+            self.search.setPlaceholderText("찾기: 이름·별칭·메모 (공백·대문자·프롬프트 표기 그대로 써도 됨)  Ctrl+F")
+
     def restyle(self) -> None:
         """테마를 바꾼 뒤: 표 글자색(모델이 토큰에서 읽음)과 검색 아이콘을 다시 그린다."""
+        self._update_search_placeholder()
         self._search_icon.setIcon(theme.icon("search", theme.tokens()["muted"]))
         self.view.viewport().update()
 

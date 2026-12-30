@@ -1,21 +1,21 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-30 · **브랜치/커밋:** `main` (자연어 추정 엔진·커스텀 태그 관리 UX 고도화 반영)
-- **현재 단계:** 자연어 문장형 프롬프트 대응(추정 엔진 v2 · 3계층 규칙 · GUI/확장/CLI 커스텀·추정 관리 UX) 완료 및 확장·노드 팩 동기화 완료
+- **갱신:** 2026-12-30 · **브랜치/커밋:** `main` (기본 가중치 1.0 보존 · `Ctrl+↑/↓` 정본 모듈화 · 한영 태그 사전 검색 통합 완료)
+- **현재 단계:** 가중치 조절·보존 정본 체계 및 3계층 한영 태그 사전(CLI·GUI·크롬 확장) 구축 완료
 
 ## 방금 끝난 일
-- **데이터 보강:** `data/extra/community.csv`에 자연어 화풍·디자인 태그 10종(`loose lineart`, `subtle color variation`, `delicate highlights` 등) 추가, `data/guess.json`에 고신뢰 패턴(`* lineart`, `* trim`, `* color balance` 등)과 `no_head` 제외 목록 추가, `data/overlay/e621.csv` 미분류 3종(`white_sleeveless_shirt`, `bare_hands`, `side_skirt`) 분류.
-- **코어 추정 엔진 고도화 (Python ↔ JS 동등):** 끝말 추정 별칭 함정 차단 + 양방향 단복수 폴백 + `no_head`, 5단어+ 전치사/관계절 핵심 명사구(NP Head) 추출(`phrase:`), 추정 차단(`primary: "!"`, 팩 `rules`/`patterns` 구버전 하위 호환 분리), 지연 색인·캐시 기반 오타 유사 힌트(`suggest_similar`), 패턴 정밀도 평가(`evaluate_guess_pattern`), 런타임 오버레이(`TagPack.with_overlay`).
-- **3계층 규칙 & CLI:** `배열별 guess > 개인 전역(local/guess.json) > 공용 기본(data/guess.json)` 병합, `extra add`(1-Step 분류 옵션), `extra import`(선검증·롤백 원자성), `guess show/test/import`, `build`/`sync`/`extension --no-local` 경계 보호.
-- **GUI · 공용 편집기 · 크롬 확장:** PySide6 1-Step `AddExtraDialog`(부위·고유 외형 프리필), 3계층 `GuessRulesDialog` + 실시간 영향도 시험, 미리보기 우클릭 규칙 생성·차단·UTF-16 안전 오타 교체; 공용 청크 편집기(`editor.js`/`model.js`) 우클릭 메뉴·영향도 시험; 크롬 확장 NAI 패널 `chrome.storage` 로컬 사전 및 CSV/JSON 내보내기·정본 편입 정리.
-- **검증 & 동기화:** 전체 단위 테스트(605/605)·`check`·`lint` 통과, `extension` 재빌드 및 `ComfyUI_BMK_Nodes` 동기화 완료.
+- **기본 가중치 `1.0` 원형 보존 (`keep_default_weight`):** Python↔JS 코어(`bmk_tag_organizer_core.py`, `extension/engine/core.js`)에 `Token.explicit_weight`·`Options.keep_default_weight`(기본 `False`)를 추가해 `1.0::tag ::`·`(tag:1.0)` 원형 보존 및 `nai ↔ comfyui` 변환 시 대응 `1.0` 유지 구현(CLI·GUI 미리보기·크롬 확장 설정 토글 연동).
+- **`Ctrl+↑/↓` 가중치 조절 정본 모듈화:** 제로 의존성 Vanilla ESM 정본(`extension/editor/weight.js`, `weight.d.ts`, `weight_input.js`)과 Python 동등 모듈(`tools/weight_adjust.py`) 구축. `Ctrl+↑/↓`(0.1) · `Ctrl+Shift+↑/↓`(0.05) · `keepDefaultWeight` 연동 지원. `tools/sync.py`의 `EDITOR_FILES`에 등록해 `ComfyUI_BMK_Nodes` 자동 동기화 및 외부 프로젝트 이식 발판 마련(크롬 확장 패널·GUI 미리보기 입력창 적용).
+- **한영 태그 사전(glossary) & 검색 통합:** `tools/glossary.py` · `extension/engine/glossary.js` 3계층 병합(`data/glossary/` < `local/glossary/imported.json` < `local/glossary/user.json`) → `local/glossary.json.gz` 분리 빌드(외부 CSV Git 미추적, 정본 `taxonomy` 우선, `추측/Inference` 플래그 분리). CLI(`glossary import/stats`, `search`, `lookup`, `export tagcomplete --with-glossary`), 크롬 확장 NAI 미리보기 `사전 검색` 탭(`--no-local` 시 제외), GUI `Store`·`TagListPage` 한영 통합 검색 및 `EvidencePanel` 한글 사전 요약 카드 반영.
+- **검증:** 전체 테스트(Python↔JS 코어·가중치·사전 동등성·GUI·`sync.py` 포함)·`check`·`lint`·`git diff --check` 및 GUI·크롬 확장 UI 시각 확인 통과.
 
 ## 바로 할 다음 작업 (우선순위 순)
-1. NovelAI v5 실전 작업에서 크롬 확장 `내 사전`으로 누적한 로컬 커스텀 태그·규칙을 `tagorg.py extra import --with-guess` 또는 GUI `파일 → 확장 로컬 사전 가져오기…`로 정본에 주기적 편입.
-2. 새 Danbooru/e621 원본 태그 스냅샷 공개 시 `python tagorg.py import`로 델타 반영 및 `check`·`lint`·`build` 검증.
+1. 필요 시 `python tagorg.py sync`로 `ComfyUI_BMK_Nodes`에 최신 코어·팩·가중치 모듈(`weight.js`, `weight_input.js`) 반영 및 외부 프로젝트(Forge 등)로 `weight.js`/`weight.d.ts` 정본 이식.
+2. 필요 시 `python tagorg.py glossary import <autocomplete.csv>`로 로컬 사전 갱신 및 `python tagorg.py extension` 재빌드(추후 공개용 자체 공용 사전은 `data/glossary/` Track B 슬롯으로 확장).
+3. 새 Danbooru/e621 원본 태그 스냅샷 공개 시 `python tagorg.py import`로 델타 반영 및 `check`·`lint`·`build` 검증.
 
 ## 열린 결정 / 주의사항
-- 공개 배포용 팩·확장 zip·노드 팩 동기화 시 개인 전역 규칙(`local/guess.json`)을 제외하려면 `--no-local`을 사용한다(`--no-build`·`--pack`과 병행 불가).
+- 공개 배포용 팩·확장 zip·노드 팩 동기화 시 개인 규칙(`local/guess.json`) 및 외부 임포트 사전(`local/glossary.json.gz`)을 제외하려면 `--no-local`을 사용한다(`--no-build`·`--pack`과 병행 불가).
 - `data/source/*.csv`, `data/arrangements/`, `local/`, `work/`는 Git 제외 대상이며 `data/extra/user.csv`는 헤더 1줄만 커밋한다.
 - 공개 저장소이므로 작업 브랜치를 원격에 올리지 않고 검증 완료된 `main`만 push한다(`.git/hooks/pre-push` 통과 필수).
 

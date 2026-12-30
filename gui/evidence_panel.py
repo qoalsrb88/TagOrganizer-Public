@@ -108,6 +108,34 @@ class EvidencePanel(QWidget):
         self.head = _wrap(head)
         layout.addWidget(self.head)
 
+        # 로컬 한영 사전 요약 카드(local/glossary.json.gz 에 해당 태그가 있을 때만 표시)
+        self.glossary_card = QFrame()
+        self.glossary_card.setProperty("role", "card")
+        g_inner = QWidget()
+        g_inner_layout = QVBoxLayout(g_inner)
+        g_inner_layout.setContentsMargins(0, 0, 0, 0)
+        g_inner_layout.setSpacing(2)
+        self.glossary_title = QLabel(textFormat=Qt.RichText, wordWrap=True)
+        self.glossary_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.glossary_desc = QLabel(textFormat=Qt.PlainText, wordWrap=True)
+        self.glossary_desc.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.glossary_kw = QLabel(textFormat=Qt.PlainText, wordWrap=True)
+        self.glossary_kw.setProperty("role", "muted")
+        self.glossary_kw.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        g_inner_layout.addWidget(self.glossary_title)
+        g_inner_layout.addWidget(self.glossary_desc)
+        g_inner_layout.addWidget(self.glossary_kw)
+        g_inner_layout.addStretch(1)
+        g_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        g_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        g_scroll.setWidget(g_inner)
+        g_layout = QVBoxLayout(self.glossary_card)
+        g_layout.setContentsMargins(theme.SPACE[2], theme.SPACE[1], theme.SPACE[2], theme.SPACE[1])
+        g_layout.addWidget(g_scroll)
+        self.glossary_card.setMinimumHeight(86)
+        self.glossary_card.hide()
+        layout.addWidget(self.glossary_card, 1)
+
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignTop)
         form.setHorizontalSpacing(theme.SPACE[2])
@@ -130,8 +158,8 @@ class EvidencePanel(QWidget):
         card_layout = QVBoxLayout(self.card)
         card_layout.setContentsMargins(theme.SPACE[2], theme.SPACE[1], theme.SPACE[2], theme.SPACE[1])
         card_layout.addWidget(scroll)
-        layout.addWidget(self.card, 1)      # 긴 위키는 카드 안에서 스크롤
-        layout.addStretch()                 # 카드를 숨겼을 때 안내 줄을 위에 붙인다
+        layout.addWidget(self.card, 2)      # 긴 위키는 카드 안에서 스크롤
+        self._spacer = layout.addStretch()  # 카드를 모두 숨겼을 때 안내 줄을 위에 붙인다
 
     # ---- 보이기 ----
 
@@ -144,10 +172,12 @@ class EvidencePanel(QWidget):
         name = self.name
         if name is None:
             self.fetch_btn.hide()
+            self.glossary_card.hide()
             self.card.hide()
             self.head.show()
             self.status.setText(theme.span("태그 하나를 고르면 Danbooru 위키·함의·연관 태그를 보여 줍니다.", "muted"))
             return
+        self._render_glossary(name)
         self._load()
         entry = self.cache.get(name)
         fetching = name in self.fetching
@@ -162,6 +192,25 @@ class EvidencePanel(QWidget):
         if entry is not None:
             self.card.setToolTip(f"{entry.get('fetched', '')} 에 받음 · {self.path}")
             self._fill(entry)
+
+    def _render_glossary(self, name: str) -> None:
+        entry = self.store.glossary_of(name) if hasattr(self.store, "glossary_of") else None
+        if not entry:
+            self.glossary_card.hide()
+            return
+        ko = html.escape(str(entry.get("ko") or ""))
+        badge = f"  {theme.span('[추측]', 'warning')}" if entry.get("inference") else ""
+        title_parts = [theme.span("한영 사전", "muted")]
+        if ko:
+            title_parts.append(f"<b>{ko}</b>")
+        self.glossary_title.setText(" · ".join(title_parts) + badge)
+        desc = str(entry.get("desc") or "").strip()
+        self.glossary_desc.setText(desc)
+        self.glossary_desc.setVisible(bool(desc))
+        kw = [str(k).strip() for k in (entry.get("kw") or ()) if str(k).strip()]
+        self.glossary_kw.setText(f"키워드: {', '.join(kw)}" if kw else "")
+        self.glossary_kw.setVisible(bool(kw))
+        self.glossary_card.show()
 
     def _load(self) -> None:
         """처음이거나 마지막으로 읽은 뒤 캐시 파일이 바뀌었을 때만 다시 읽는다."""

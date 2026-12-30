@@ -186,6 +186,50 @@ class GlossaryTests(unittest.TestCase):
             cat2 = json.loads((ext_dir / "data" / extension.CATALOG_NAME).read_text(encoding="utf-8"))
             self.assertFalse(cat2["has_glossary"])
 
+    def test_gui_store_search_and_evidence_glossary_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            csv_path = t / "ac.csv"
+            _write_sample_csv(csv_path)
+            entries, _ = glossary.parse_autocomplete_csv(csv_path, self.pack)
+            gl_path = t / "glossary.json.gz"
+            glossary.write_glossary_pack(glossary.build_glossary_pack(entries), gl_path)
+
+            from test_gui import make_store
+            from gui.store import Query, Store
+            base_store, ov_path = make_store(tmp)
+            store = Store(loader=base_store._loader, overlay_path=ov_path, committed=lambda: None,
+                          extra_dir=base_store.extra_dir, glossary_path=gl_path)
+
+            # 한글명·키워드 통합 검색 (한글 정확 일치 우선)
+            res_ko = store.find(Query(text="미소", type=None))
+            self.assertTrue(res_ko)
+            self.assertEqual(res_ko[0].name, "smile")
+            res_kw = store.find(Query(text="벽안", type=None))
+            self.assertEqual([e.name for e in res_kw], ["blue_eyes"])
+            self.assertEqual(store.glossary_of("long_hair")["ko"], "장발")
+
+            # EvidencePanel 한글 사전 요약 카드 표시·숨김 확인
+            try:
+                from PySide6.QtWidgets import QApplication
+                from gui.evidence_panel import EvidencePanel
+            except ImportError:
+                return
+            app = QApplication.instance() or QApplication([])
+            panel = EvidencePanel(store, path=t / "ev.json", get=lambda *a: None, delay=0)
+            try:
+                panel.set_name("smile")
+                self.assertFalse(panel.glossary_card.isHidden())
+                self.assertIn("미소", panel.glossary_title.text())
+                self.assertIn("표정", panel.glossary_desc.text())
+                self.assertIn("웃음", panel.glossary_kw.text())
+
+                panel.set_name("nonexistent_tag_xyz")
+                self.assertTrue(panel.glossary_card.isHidden())
+            finally:
+                panel.close()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
