@@ -10,13 +10,59 @@ from PySide6.QtWidgets import (
     QLineEdit, QPlainTextEdit, QPushButton, QTableView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from tools import fix
+from tools import fix, glossary
 from tools.tagdb import STATUSES
 
 from . import theme
-from .models import COL_COUNT, COL_NAME, COL_PRIMARY, COL_RATING, COL_REGIONS, COL_STATUS, COL_TYPE, TagTableModel
+from .models import (COL_COUNT, COL_KO, COL_NAME, COL_PRIMARY, COL_RATING, COL_REGIONS, COL_STATUS, COL_TYPE,
+                     TagTableModel)
 from .store import (AUTO, EXTRA_ALL, ORIGINAL, SITE_ALL, SITE_TYPE_LABELS, TYPE_LABELS, UNCLASSIFIED, Query, Store,
                     db_label)
+
+
+class SearchLineEdit(QLineEdit):
+    """한글 등 IME 조합 중(preedit) 글자까지 실시간 반영하는 검색 입력창."""
+
+    effective_text_changed = Signal(str)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._preedit = ""
+        self._last_effective = ""
+        self.textChanged.connect(self._emit_if_changed)
+
+    def effective_text(self) -> str:
+        """확정된 텍스트와 커서 위치의 IME 조합 중 문자열(preedit)을 합쳐 반환한다."""
+        text = self.text()
+        if not self._preedit:
+            return text
+        sel_start = self.selectionStart()
+        if sel_start >= 0:
+            sel_end = sel_start + len(self.selectedText())
+            return text[:sel_start] + self._preedit + text[sel_end:]
+        pos = self.cursorPosition()
+        return text[:pos] + self._preedit + text[pos:]
+
+    def inputMethodEvent(self, event) -> None:
+        self._preedit = event.preeditString() or ""
+        super().inputMethodEvent(event)
+        self._emit_if_changed()
+
+    def setText(self, text: str) -> None:
+        self._preedit = ""
+        super().setText(text)
+        self._emit_if_changed()
+
+    def clear(self) -> None:
+        self._preedit = ""
+        super().clear()
+        self._emit_if_changed()
+
+    def _emit_if_changed(self, *_args) -> None:
+        cur = self.effective_text()
+        if cur != self._last_effective:
+            self._last_effective = cur
+            self.effective_text_changed.emit(cur)
 
 
 class TagListPage(QWidget):
@@ -29,9 +75,11 @@ class TagListPage(QWidget):
         super().__init__(parent)
         self.store = store
         self.queue = queue
+        self._last_search_text = ""
+        self._user_sorted_during_search = False
         self._sel_timer = QTimer(self, singleShot=True, interval=40)
         self._sel_timer.timeout.connect(lambda: self.selection_changed.emit(self.selected_names()))
-        self._search_timer = QTimer(self, singleShot=True, interval=250)
+        self._search_timer = QTimer(self, singleShot=True, interval=80)
         self._search_timer.timeout.connect(lambda: self.refresh(keep=False))
         self._build()
         self.refresh(keep=False)
@@ -42,13 +90,13 @@ class TagListPage(QWidget):
         layout.setSpacing(theme.SPACE[1])
         bar = QHBoxLayout()
         bar.setSpacing(theme.SPACE[1])
-        self.search = QLineEdit(clearButtonEnabled=True)
+        self.search = SearchLineEdit(clearButtonEnabled=True)
         self._update_search_placeholder()
         self._search_icon = self.search.addAction(theme.icon("search", theme.tokens()["muted"]),
                                                   QLineEdit.LeadingPosition)
-        self.search.textChanged.connect(lambda _: self._search_timer.start())
+        self.search.effective_text_changed.connect(self._on_search_changed)
         bar.addWidget(self.search, 3)
-        self.type_combo = self._combo([("일반", 0), ("전체 종류", None)] +
+        self.type_combo = self._combo([("전체 종류", None), ("일반", 0)] +
                                       [(TYPE_LABELS[t], t) for t in (1, 3, 4, 5, -1)] +
                                       [("확장 DB 전부", EXTRA_ALL)] +
                                       [(f"확장: {db_label(db)}", f"extra:{db}") for db in self.store.extra_files] +
@@ -95,19 +143,32 @@ class TagListPage(QWidget):
         header = self.view.horizontalHeader()
         header.setStretchLastSection(True)
         header.setSectionResizeMode(QHeaderView.Interactive)
-        for col, width in ((COL_NAME, 240), (COL_TYPE, 56), (COL_COUNT, 76), (COL_PRIMARY, 170),
-                           (COL_REGIONS, 130), (COL_STATUS, 76)):
+        for col, width in ((COL_NAME, 230), (COL_KO, 150), (COL_TYPE, 56), (COL_COUNT, 76), (COL_PRIMARY, 160),
+                           (COL_REGIONS, 125), (COL_STATUS, 76)):
             self.view.setColumnWidth(col, width)
+        self.view.setColumnHidden(COL_KO, not bool(self.store.glossary_entries))
         if self.queue:      # 보류 목록은 분류 칸이 모두 비어 있으니 메모(뜻 짐작)를 넓게
             for col in (COL_TYPE, COL_PRIMARY, COL_RATING, COL_REGIONS):
                 self.view.setColumnHidden(col, True)
             self.view.setColumnWidth(COL_NAME, 260)
         self.view.setSortingEnabled(True)
         self.view.sortByColumn(COL_COUNT, Qt.DescendingOrder)
+        header.sectionClicked.connect(self._on_header_clicked)
         self.view.selectionModel().selectionChanged.connect(lambda *_: self._sel_timer.start())
         layout.addWidget(self.view, 1)
         for combo in (self.type_combo, self.sub_combo, self.status_combo, self.rating_combo):
             combo.currentIndexChanged.connect(lambda _: self.refresh(keep=False))
+
+    def _on_search_changed(self, text: str) -> None:
+        """검색창 전체가 단독 자모 1글자('ㄹ'·'ㅂ' 등)일 때만 직전 목록을 유지해 깜빡임을 막는다."""
+        if glossary.is_lone_jamo(text):
+            return
+        self._search_timer.start()
+
+    def _on_header_clicked(self, _section: int) -> None:
+        if self.search.effective_text().strip():
+            self._user_sorted_during_search = True
+            self.view.horizontalHeader().setSortIndicatorShown(True)
 
     @staticmethod
     def _combo(items) -> QComboBox:
@@ -137,16 +198,18 @@ class TagListPage(QWidget):
     def restyle(self) -> None:
         """테마를 바꾼 뒤: 표 글자색(모델이 토큰에서 읽음)과 검색 아이콘을 다시 그린다."""
         self._update_search_placeholder()
+        self.view.setColumnHidden(COL_KO, not bool(self.store.glossary_entries))
         self._search_icon.setIcon(theme.icon("search", theme.tokens()["muted"]))
         self.view.viewport().update()
 
     # ---- 내용 ----
 
     def query(self) -> Query:
+        text = self.search.effective_text()
         if self.queue:      # 원본 태그의 보류만(확장 DB 의 보류는 대부분 동명이인 이름이라 태그 목록에서)
-            return Query(text=self.search.text(), type=ORIGINAL, primary="etc")
+            return Query(text=text, type=ORIGINAL, primary="etc")
         main, sub = self.main_combo.currentData(), self.sub_combo.currentData()
-        return Query(text=self.search.text(), type=self.type_combo.currentData(),
+        return Query(text=text, type=self.type_combo.currentData(),
                      primary=f"{main}/{sub}" if main and sub else main or "",
                      status=self.status_combo.currentData() or "", rating=self.rating_combo.currentData())
 
@@ -155,15 +218,24 @@ class TagListPage(QWidget):
 
         notify=False 면 편집 패널에 선택 변경을 알리지 않는다(저장 직후 패널이 고친 태그를 계속 보여 주게).
         """
+        self.view.setColumnHidden(COL_KO, not bool(self.store.glossary_entries))
         names = self.selected_names() if keep else []
         current = self.current_name() if keep else None
-        entries = self.store.find(self.query())
+        q = self.query()
+        norm_text = q.text.strip()
+        if norm_text != self._last_search_text:
+            self._last_search_text = norm_text
+            self._user_sorted_during_search = False
+        use_relevance = bool(norm_text) and not self._user_sorted_during_search
+        entries = self.store.find(q)
         self.view.selectionModel().blockSignals(not notify)
         try:
             self.model.set_entries(entries)
             header = self.view.horizontalHeader()
-            if header.sortIndicatorSection() != COL_COUNT or header.sortIndicatorOrder() != Qt.DescendingOrder:
-                self.model.sort(header.sortIndicatorSection(), header.sortIndicatorOrder())
+            header.setSortIndicatorShown(not use_relevance)
+            if not use_relevance:
+                if bool(norm_text) or header.sortIndicatorSection() != COL_COUNT or header.sortIndicatorOrder() != Qt.DescendingOrder:
+                    self.model.sort(header.sortIndicatorSection(), header.sortIndicatorOrder())
             self.count_label.setText(f"{len(entries):,}개")
             if names:
                 self.select_names(names, current)

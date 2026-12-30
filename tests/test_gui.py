@@ -77,7 +77,8 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(all(n in ("maple_leaf", "ginkgo_leaf") for n in self.names(primary="etc")))
         self.assertEqual(self.names(primary=UNCLASSIFIED), ["unclassified_thing"])
         self.assertEqual(self.names(type=None, status=AUTO)[:2], ["vocaloid", "hatsune_miku"])
-        self.assertNotIn("hatsune_miku", self.names())                                            # 기본은 일반만
+        self.assertIn("hatsune_miku", self.names())                                               # 기본은 전체 종류
+        self.assertNotIn("hatsune_miku", self.names(type=0))                                      # 일반만 지정 시 제외
         self.assertEqual(self.names(type=None, primary="subject/character"), ["hatsune_miku", "sagisawa_fumika"])
         self.assertEqual(self.names(rating="q"), ["nipples"])
         self.assertEqual(self.names(status="accepted", primary="action"), ["smile"])

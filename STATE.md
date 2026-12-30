@@ -1,9 +1,11 @@
 # 현재 작업 상태 (Working Memory — 덮어쓰기 전용, ≤ 100줄)
 
-- **갱신:** 2026-12-30 · **브랜치/커밋:** `main` (기본 가중치 1.0 보존 · `Ctrl+↑/↓` 정본 모듈화 · 한영 태그 사전 검색 통합 완료)
-- **현재 단계:** 가중치 조절·보존 정본 체계 및 3계층 한영 태그 사전(CLI·GUI·크롬 확장) 구축 완료
+- **갱신:** 2026-12-30 · **브랜치/커밋:** `main` (한영 검색 알고리즘 고도화 · GUI IME 실시간 검색 · 전체 종류 기본값 · 한글명 컬럼)
+- **현재 단계:** 한영 태그 사전 검색 엔진(Python↔JS·GUI) 고도화 및 IME 실시간 검색·로컬 사전 복구 완료
 
 ## 방금 끝난 일
+- **한영 검색 엔진 고도화 & 콜론 파서 수정:** `tools/glossary.py` · `extension/engine/glossary.js`에 균형형 다단계 스코어링(원형 최우선 → 공백 무시 → 2글자+ 외래어 표기 완화 `버추얼↔버츄얼` 등 → 한글명 단어 경계 우선 → 겹받침 포함 IME 자모 접두/부분 매칭 → 다중 단어 AND·설명문 폴백)과 괄호 인식 콜론 파서(`repair_colon_entries`로 기존 로컬 사전 135건 복구·`extension/data` 재빌드) 반영.
+- **GUI 태그 목록 UX·IME·성능 개선:** `gui/pages.py`·`gui/models.py`·`gui/store.py`에서 기본 종류 필터를 최상단 `전체 종류`로 변경, `SearchLineEdit` IME `preedit` 실시간 반영(단독 자모 1글자 깜빡임 방지, 디바운스 `80ms`), 사전 경량 색인화(`str.translate` 포함, 실측 275ms → 45~109ms), `한글명` 컬럼 추가(사전 미로드 시 숨김) 및 검색 중 자동 관련도 정렬·헤더 클릭 정렬 연동 구현.
 - **기본 가중치 `1.0` 원형 보존 (`keep_default_weight`):** Python↔JS 코어(`bmk_tag_organizer_core.py`, `extension/engine/core.js`)에 `Token.explicit_weight`·`Options.keep_default_weight`(기본 `False`)를 추가해 `1.0::tag ::`·`(tag:1.0)` 원형 보존 및 `nai ↔ comfyui` 변환 시 대응 `1.0` 유지 구현(CLI·GUI 미리보기·크롬 확장 설정 토글 연동).
 - **`Ctrl+↑/↓` 가중치 조절 정본 모듈화:** 제로 의존성 Vanilla ESM 정본(`extension/editor/weight.js`, `weight.d.ts`, `weight_input.js`)과 Python 동등 모듈(`tools/weight_adjust.py`) 구축. `Ctrl+↑/↓`(0.1) · `Ctrl+Shift+↑/↓`(0.05) · `keepDefaultWeight` 연동 지원. `tools/sync.py`의 `EDITOR_FILES`에 등록해 `ComfyUI_BMK_Nodes` 자동 동기화 및 외부 프로젝트 이식 발판 마련(크롬 확장 패널·GUI 미리보기 입력창 적용).
 - **한영 태그 사전(glossary) & 검색 통합:** `tools/glossary.py` · `extension/engine/glossary.js` 3계층 병합(`data/glossary/` < `local/glossary/imported.json` < `local/glossary/user.json`) → `local/glossary.json.gz` 분리 빌드(외부 CSV Git 미추적, 정본 `taxonomy` 우선, `추측/Inference` 플래그 분리). CLI(`glossary import/stats`, `search`, `lookup`, `export tagcomplete --with-glossary`), 크롬 확장 NAI 미리보기 `사전 검색` 탭(`--no-local` 시 제외), GUI `Store`·`TagListPage` 한영 통합 검색 및 `EvidencePanel` 한글 사전 요약 카드 반영.

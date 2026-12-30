@@ -31,6 +31,16 @@ def _write_sample_csv(path: Path) -> None:
          "[기타 → 기타] 추측: 불명확한 태그 설명입니다. / 키워드: 추측키워드, 미상"],
         ["blue_eyes", "0", "1887667",
          "[인물 → 신체 부위] 파란 눈: 파란색 눈동자를 가진 캐릭터에 사용되는 태그입니다. / 키워드: 벽안, 파란 눈, 눈동자"],
+        ["virtual_youtuber", "0", "656987",
+         "[출처 → 기타] 버츄얼 유튜버: 디지털 아바타로 활동하는 제작자입니다. / 키워드: 버튜버, VTuber, 가상 유튜버"],
+        ["hakurei_reimu", "4", "101613",
+         "[출처 → 캐릭터] 하쿠레이 레이무: 동방 프로젝트의 주인공입니다. / 키워드: 하쿠레이 레이무, 동방 프로젝트, 무녀"],
+        ["yin_yang_orb", "0", "2617",
+         "[사물 → 소품] 음양옥: 하쿠레이 레이무가 사용하는 구슬입니다. / 키워드: 음양, 구슬, 레이무"],
+        ["silver_wolf_(honkai:_star_rail)", "4", "6150",
+         "[출처 → 캐릭터] 은랑 (붕괴: 스타레일): 게임 '붕괴: 스타레일'의 해커 캐릭터입니다. / 키워드: 붕괴 스타레일, 은랑, 해커"],
+        ["nijisanji", "3", "92390",
+         "[출처 → 작품] 니지산지: 대형 버츄얼 유튜버 그룹입니다. / 키워드: 버튜버, 라이버"],
     ]
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         csv.writer(f).writerows(rows)
@@ -47,13 +57,35 @@ class GlossaryTests(unittest.TestCase):
             csv_path = t / "autocomplete.csv"
             _write_sample_csv(csv_path)
 
-            # 1) 기본(전체 수용) + 추측 플래그 확인
+            # 1) 기본(전체 수용) + 추측 플래그 확인 + 괄호 안 콜론 파싱 보존 확인
             entries, stats = glossary.parse_autocomplete_csv(csv_path, self.pack)
-            self.assertEqual(stats["kept"], 6)
+            self.assertEqual(stats["kept"], 11)
             self.assertEqual(stats["inference"], 1)
             self.assertTrue(entries["obscure tag"]["inference"])
             self.assertEqual(entries["long hair"]["ko"], "장발")
             self.assertIn("롱헤어", entries["long hair"]["kw"])
+            self.assertEqual(entries["silver wolf (honkai: star rail)"]["ko"], "은랑 (붕괴: 스타레일)")
+            self.assertIn("해커 캐릭터", entries["silver wolf (honkai: star rail)"]["desc"])
+
+            # 기존 깨진 콜론 엔트리 무손실 복구 확인
+            broken = {
+                "silver wolf (honkai: star rail)": {
+                    "ko": "은랑 (붕괴",
+                    "desc": "스타레일): 게임 '붕괴: 스타레일'의 캐릭터입니다.",
+                    "kw": ["은랑"],
+                    "inference": False,
+                },
+                "2b (nier:automata)": {
+                    "ko": "2B (니어",
+                    "desc": "오토마타): '니어:오토마타'의 주인공입니다.",
+                    "kw": ["2B"],
+                    "inference": False,
+                },
+            }
+            repaired, rep_count = glossary.repair_colon_entries(broken)
+            self.assertEqual(rep_count, 2)
+            self.assertEqual(repaired["silver wolf (honkai: star rail)"]["ko"], "은랑 (붕괴: 스타레일)")
+            self.assertEqual(repaired["2b (nier:automata)"]["ko"], "2B (니어: 오토마타)")
 
             # 2) --min-count 및 --general-only 필터
             filtered, fstats = glossary.parse_autocomplete_csv(csv_path, self.pack, min_count=1000, general_only=True)
@@ -85,7 +117,7 @@ class GlossaryTests(unittest.TestCase):
                 user_path=user_path, out_path=out_pack,
             )
             self.assertTrue(out_pack.is_file())
-            self.assertEqual(res["total"], 7)  # 6(csv) + blush(public)
+            self.assertEqual(res["total"], 12)  # 11(csv) + blush(public)
             loaded = glossary.load_glossary_pack(out_pack)
             self.assertEqual(loaded["entries"]["blush"]["ko"], "홍조")       # 공용 유지
             self.assertEqual(loaded["entries"]["long hair"]["ko"], "장발")   # 임포트 적용
@@ -107,6 +139,26 @@ class GlossaryTests(unittest.TestCase):
             hits_kw = glossary.search_glossary("벽안", self.pack, gl)
             self.assertEqual(hits_kw[0]["key"], "blue eyes")
             self.assertEqual(hits_kw[0]["match"], "kw_exact")
+
+            # 외래어 표기 완화(버추얼 ↔ 버츄얼) 및 공백 무시(버추얼유튜버)
+            hits_vt = glossary.search_glossary("버추얼 유튜버", self.pack, gl)
+            self.assertEqual(hits_vt[0]["key"], "virtual youtuber")
+            self.assertEqual(hits_vt[0]["match"], "ko_fold_exact")
+            hits_vt_cmp = glossary.search_glossary("버추얼유튜버", self.pack, gl)
+            self.assertEqual(hits_vt_cmp[0]["key"], "virtual youtuber")
+
+            # 한글명 단어 일치(ko_word)가 키워드 정확 일치(kw_exact)보다 우선
+            hits_reimu = glossary.search_glossary("레이무", self.pack, gl)
+            self.assertEqual(hits_reimu[0]["key"], "hakurei reimu")
+            self.assertEqual(hits_reimu[0]["match"], "ko_word")
+
+            # IME 조합 중간 자모 접두/부분 매칭(받침 도깨비불·겹받침 포함)
+            self.assertEqual(glossary.search_glossary("버충", self.pack, gl)[0]["key"], "virtual youtuber")
+            self.assertEqual(glossary.search_glossary("은ㄹ", self.pack, gl)[0]["key"], "silver wolf (honkai: star rail)")
+            self.assertEqual(glossary.search_glossary("니지삱", self.pack, gl)[0]["key"], "nijisanji")
+            self.assertEqual(glossary.search_glossary("레임", self.pack, gl)[0]["key"], "hakurei reimu")
+            self.assertTrue(glossary.is_lone_jamo("ㄹ"))
+            self.assertFalse(glossary.is_lone_jamo("은ㄹ"))
 
             # 정본 taxonomy 카테고리 필터 (외부 CSV 분류 대신 우리 taxonomy 사용)
             hits_hair = glossary.search_glossary("", self.pack, gl, category="body/hair")
@@ -133,6 +185,16 @@ class GlossaryTests(unittest.TestCase):
                 {"query": "벽안"},
                 {"query": "롱헤어"},
                 {"query": "파란 눈동자"},
+                {"query": "버추얼 유튜버"},
+                {"query": "버추얼유튜버"},
+                {"query": "버충"},
+                {"query": "레이무"},
+                {"query": "레임"},
+                {"query": "은ㄹ"},
+                {"query": "은랑"},
+                {"query": "니지삱"},
+                {"query": "하쿠레이레이무"},
+                {"query": "longhair"},
                 {"query": "", "category": "body/hair"},
                 {"query": "", "category": "subject"},
                 {"query": "추측키워드", "exclude_inference": False},
@@ -209,14 +271,20 @@ class GlossaryTests(unittest.TestCase):
             self.assertEqual([e.name for e in res_kw], ["blue_eyes"])
             self.assertEqual(store.glossary_of("long_hair")["ko"], "장발")
 
-            # EvidencePanel 한글 사전 요약 카드 표시·숨김 확인
+            # EvidencePanel 한글 사전 요약 카드 표시·숨김 및 TagListPage IME·기본값·한글명 컬럼·정렬 검증
             try:
+                from PySide6.QtCore import Qt
+                from PySide6.QtGui import QInputMethodEvent
                 from PySide6.QtWidgets import QApplication
                 from gui.evidence_panel import EvidencePanel
+                from gui.models import COL_COUNT, COL_KO
+                from gui.pages import TagListPage
             except ImportError:
                 return
             app = QApplication.instance() or QApplication([])
             panel = EvidencePanel(store, path=t / "ev.json", get=lambda *a: None, delay=0)
+            page = TagListPage(store)
+            page_no_gl = TagListPage(base_store)
             try:
                 panel.set_name("smile")
                 self.assertFalse(panel.glossary_card.isHidden())
@@ -226,8 +294,45 @@ class GlossaryTests(unittest.TestCase):
 
                 panel.set_name("nonexistent_tag_xyz")
                 self.assertTrue(panel.glossary_card.isHidden())
+
+                # 1) 기본 필터가 최상단 '전체 종류(None)'인지 확인
+                self.assertEqual(page.type_combo.currentIndex(), 0)
+                self.assertEqual(page.type_combo.itemText(0), "전체 종류")
+                self.assertIsNone(page.type_combo.currentData())
+
+                # 2) 사전 유무에 따른 한글명 컬럼 표시/숨김
+                self.assertFalse(page.view.isColumnHidden(COL_KO))
+                self.assertTrue(page_no_gl.view.isColumnHidden(COL_KO))
+                row_smile = page.model.row_of("smile")
+                self.assertEqual(page.model.data(page.model.index(row_smile, COL_KO)), "미소")
+
+                # 3) IME preedit 실시간 반영 및 단독 자모 1글자 깜빡임 방지
+                before_count = page.model.rowCount()
+                page.search.inputMethodEvent(QInputMethodEvent("ㅁ", []))
+                self.assertEqual(page.search.effective_text(), "ㅁ")
+                self.assertFalse(page._search_timer.isActive())  # 단독 자모 1글자는 직전 목록 유지
+                self.assertEqual(page.model.rowCount(), before_count)
+
+                page.search.inputMethodEvent(QInputMethodEvent("미소", []))
+                self.assertEqual(page.search.effective_text(), "미소")
+                self.assertTrue(page._search_timer.isActive())
+                page._search_timer.stop()
+                page.refresh(keep=False)
+                self.assertEqual(page.model.entries[0].name, "smile")
+                self.assertFalse(page.view.horizontalHeader().isSortIndicatorShown())  # 검색 중 관련도 순
+
+                # 4) 검색 중 헤더 클릭 시 사용자 정렬 존중, 검색어 비우면 복귀
+                page._on_header_clicked(COL_COUNT)
+                self.assertTrue(page.view.horizontalHeader().isSortIndicatorShown())
+                page.search.clear()
+                page._search_timer.stop()
+                page.refresh(keep=False)
+                self.assertTrue(page.view.horizontalHeader().isSortIndicatorShown())
+                self.assertEqual(page.model.rowCount(), before_count)
             finally:
                 panel.close()
+                page.close()
+                page_no_gl.close()
                 app.processEvents()
 
 

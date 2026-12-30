@@ -10,8 +10,8 @@ from PySide6.QtGui import QColor, QIcon, QPixmap
 from . import theme
 from .store import AUTO, EXTRA_SHORT, SITE_TYPE_LABELS, TYPE_LABELS, Entry, Store, db_label
 
-COLUMNS = ("태그", "종류", "사용량", "분류", "등급", "부위", "상태", "메모")
-COL_NAME, COL_TYPE, COL_COUNT, COL_PRIMARY, COL_RATING, COL_REGIONS, COL_STATUS, COL_NOTE = range(len(COLUMNS))
+COLUMNS = ("태그", "한글명", "종류", "사용량", "분류", "등급", "부위", "상태", "메모")
+COL_NAME, COL_KO, COL_TYPE, COL_COUNT, COL_PRIMARY, COL_RATING, COL_REGIONS, COL_STATUS, COL_NOTE = range(len(COLUMNS))
 STATUS_LABELS = {AUTO: "자동(type)", "": "미분류"}
 
 
@@ -78,6 +78,8 @@ class TagTableModel(QAbstractTableModel):
             primary, _ = self.store.primary_of(e)
             return self._icon(primary.partition("/")[0]) if primary else None
         if role == Qt.ToolTipRole:
+            if col == COL_KO:
+                return self._glossary_tooltip(e.name)
             if col == COL_PRIMARY:
                 primary, _ = self.store.primary_of(e)
                 return self.store.labels.get(primary, primary) or None
@@ -89,21 +91,54 @@ class TagTableModel(QAbstractTableModel):
                 lines += [f"same_as: {row['same_as']}"] if row.get("same_as") else []
                 lines += [] if row else ["e621.csv 행 없음 — 지금 분류는 자동(종류·Danbooru 별칭)"]
                 shown = [a for a in e.aliases if not a.startswith("/")]
-                return "\n".join(lines + (["별칭: " + ", ".join(shown[:20])] if shown else []))
+                if shown:
+                    lines.append("별칭: " + ", ".join(shown[:20]))
+                gtip = self._glossary_tooltip(e.name)
+                if gtip:
+                    lines.append(gtip)
+                return "\n".join(lines)
             if col == COL_NAME and e.db:
                 row = self.store.row(e.name)
                 lines = [f"확장 DB {db_label(e.db)}"] + [f"{k}: {row[k]}" for k in
                                                        ("same_as", "models", "use_instead", "aliases") if row.get(k)]
+                gtip = self._glossary_tooltip(e.name)
+                if gtip:
+                    lines.append(gtip)
                 return "\n".join(lines)
-            shown = [a for a in e.aliases if not a.startswith("/")] if col == COL_NAME else []
-            if shown:
-                return "별칭: " + ", ".join(shown[:20])
+            if col == COL_NAME:
+                lines = []
+                shown = [a for a in e.aliases if not a.startswith("/")]
+                if shown:
+                    lines.append("별칭: " + ", ".join(shown[:20]))
+                gtip = self._glossary_tooltip(e.name)
+                if gtip:
+                    lines.append(gtip)
+                return "\n".join(lines) if lines else None
         return None
+
+    def _glossary_tooltip(self, name: str) -> Optional[str]:
+        g = self.store.glossary_of(name)
+        if not g:
+            return None
+        parts = []
+        ko = str(g.get("ko") or "").strip()
+        if ko:
+            badge = " [추측]" if g.get("inference") else ""
+            parts.append(f"한글명: {ko}{badge}")
+        kw = [str(k).strip() for k in (g.get("kw") or ()) if str(k).strip()]
+        if kw:
+            parts.append("키워드: " + ", ".join(kw[:12]))
+        desc = str(g.get("desc") or "").strip()
+        if desc:
+            parts.append(desc[:160] + ("…" if len(desc) > 160 else ""))
+        return "\n".join(parts) if parts else None
 
     def _text(self, e: Entry, col: int) -> str:
         row = self.store.row(e.name)
         if col == COL_NAME:
             return e.name
+        if col == COL_KO:
+            return self.store.glossary_ko(e.name)
         if col == COL_TYPE:
             if e.site:
                 return f"{e.site} {SITE_TYPE_LABELS.get(e.type, e.type)}"
@@ -138,6 +173,8 @@ class TagTableModel(QAbstractTableModel):
             key = lambda e: (e.count, e.name)                       # noqa: E731
         elif column == COL_NAME:
             key = lambda e: e.name                                  # noqa: E731
+        elif column == COL_KO:
+            key = lambda e: (not self.store.glossary_ko(e.name), self.store.glossary_ko(e.name), -e.count)  # noqa: E731
         elif column == COL_RATING:                                  # 글자 순이 아니라 general → explicit
             key = lambda e: (theme.RATING_ORDER.get(self.store.row(e.name).get("rating", ""), 9), -e.count)  # noqa: E731
         else:

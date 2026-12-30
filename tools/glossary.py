@@ -34,16 +34,163 @@ USER_PATH = LOCAL_DIR / "user.json"
 GLOSSARY_PACK_PATH = tagdb.ROOT / "local" / "glossary.json.gz"
 
 # "[대분류 → 소분류] 한글명: 설명문 / 키워드: a, b, c" 형식 파서
-_DESC_RE = re.compile(r"^(?:\[([^\]]+)\]\s*)?([^:：]+)[:：]\s*(.*)$", re.DOTALL)
+_CAT_PREFIX_RE = re.compile(r"^\[([^\]]+)\]\s*", re.DOTALL)
 _KW_SPLIT_RE = re.compile(r"\s*/\s*키워드\s*[:：]\s*", re.IGNORECASE)
 _INFERENCE_RE = re.compile(r"(?:^|[\s\[(])(?:추측|inference)\b", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
+_WORD_SEP_RE = re.compile(r"[\s()\[\]{},./·•:：\-–—]+")
+_HANGUL_RE = re.compile(r"[\u3131-\u3163\uac00-\ud7a3]")
+
+_CHOSEONG = (
+    "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ",
+    "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+_JUNGSEONG = (
+    "ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅘ", "ㅙ",
+    "ㅚ", "ㅛ", "ㅜ", "ㅝ", "ㅞ", "ㅟ", "ㅠ", "ㅡ", "ㅢ", "ㅣ",
+)
+_JONGSEONG = (
+    "", "ㄱ", "ㄲ", "ㄱㅅ", "ㄴ", "ㄴㅈ", "ㄴㅎ", "ㄷ", "ㄹ", "ㄹㄱ", "ㄹㅁ",
+    "ㄹㅂ", "ㄹㅅ", "ㄹㅌ", "ㄹㅍ", "ㄹㅎ", "ㅁ", "ㅂ", "ㅂㅅ", "ㅅ", "ㅆ",
+    "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+# 외래어 한글 표기 완화용 인덱스:
+# 초성: ㅅ(9), ㅆ(10), ㅈ(12), ㅉ(13), ㅊ(14), ㅌ(16), ㅍ(17)
+_YU_TO_U_CHO = frozenset((9, 10, 12, 13, 14, 16, 17))
+_PALATAL_CHO = frozenset((12, 13, 14))
+_OPEN_BRACKETS = frozenset(("(", "（", "[", "【", "{"))
+_CLOSE_BRACKETS = frozenset((")", "）", "]", "】", "}"))
 
 _CACHE: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
 
 
 def _norm_query(text: str) -> str:
     return _WS_RE.sub(" ", text.replace("_", " ").strip().lower())
+
+
+def _compact(norm_text: str) -> str:
+    return norm_text.replace(" ", "")
+
+
+def has_hangul(text: str) -> bool:
+    """문자열에 한글 음절 또는 자모가 하나라도 포함되어 있는지 반환한다."""
+    return bool(_HANGUL_RE.search(text or ""))
+
+
+def is_lone_jamo(text: str) -> bool:
+    """공백을 제외한 문자열이 단독 한글 자모 1글자('ㄹ', 'ㅂ' 등)인지 판별한다."""
+    s = (text or "").strip()
+    if len(s) != 1:
+        return False
+    code = ord(s)
+    return 0x3131 <= code <= 0x3163
+
+
+def _build_hangul_tables() -> Tuple[Dict[int, str], Dict[int, str]]:
+    """모듈 로드 시 1회만 C 레벨 str.translate 용 자모 분해·외래어 완화 테이블을 만든다."""
+    jamo_tbl: Dict[int, str] = {32: ""}
+    fold_tbl: Dict[int, str] = {32: ""}
+    for code in range(0xAC00, 0xD7A4):
+        idx = code - 0xAC00
+        cho = idx // 588
+        jung = (idx % 588) // 28
+        jong = idx % 28
+        jamo_tbl[code] = _CHOSEONG[cho] + _JUNGSEONG[jung] + _JONGSEONG[jong]
+
+        new_jung = jung
+        if jung in (1, 3, 7):
+            new_jung = 5
+        elif jung == 17 and cho in _YU_TO_U_CHO:
+            new_jung = 13
+        elif cho in _PALATAL_CHO and jung in (2, 6, 12):
+            new_jung = 0 if jung == 2 else (4 if jung == 6 else 8)
+        elif cho == 9 and jung == 15:
+            new_jung = 5
+        if new_jung != jung:
+            fold_tbl[code] = chr(0xAC00 + cho * 588 + new_jung * 28 + jong)
+    return jamo_tbl, fold_tbl
+
+
+_JAMO_TABLE, _LOANWORD_TABLE = _build_hangul_tables()
+
+
+def hangul_jamo(text: str) -> str:
+    """한글 완성 음절을 자모열로 분해한다(겹받침은 두 단자음으로 분리, 공백 제외)."""
+    return text.translate(_JAMO_TABLE)
+
+
+def loanword_fold(text: str) -> str:
+    """한국어 외래어 관용 표기 편차(츄↔추, 쥬↔주, ㅐ↔ㅔ 등)를 보수적으로 정규화한다(공백 제외)."""
+    return text.translate(_LOANWORD_TABLE)
+
+
+def _split_words(norm_text: str) -> List[str]:
+    if not norm_text:
+        return []
+    return [w for w in _WORD_SEP_RE.split(norm_text) if w]
+
+
+def _split_title_desc(head_desc: str) -> Tuple[str, str, str]:
+    """'[대분류 → 소분류] 한글명: 설명문'에서 괄호 안 콜론을 건너뛰어 (ext_cat, ko, desc)를 분리한다."""
+    ext_cat = ""
+    rest = head_desc
+    m = _CAT_PREFIX_RE.match(head_desc)
+    if m:
+        ext_cat = (m.group(1) or "").strip()
+        rest = head_desc[m.end():]
+
+    depth = 0
+    colon_idx = -1
+    fallback_idx = -1
+    for i, ch in enumerate(rest):
+        if ch in _OPEN_BRACKETS:
+            depth += 1
+        elif ch in _CLOSE_BRACKETS:
+            if depth > 0:
+                depth -= 1
+        elif ch in (":", "："):
+            if fallback_idx < 0:
+                fallback_idx = i
+            if depth == 0:
+                colon_idx = i
+                break
+
+    split_at = colon_idx if colon_idx >= 0 else fallback_idx
+    if split_at < 0:
+        return ext_cat, "", rest.strip()
+    ko = rest[:split_at].strip()
+    desc = rest[split_at + 1:].strip()
+    return ext_cat, ko, desc
+
+
+def repair_colon_entries(entries: Mapping[str, Mapping[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], int]:
+    """괄호 안 콜론으로 한글명이 잘린 기존 사전 엔트리(예: ko='은랑 (붕괴', desc='스타레일): ...')를 복구한다."""
+    fixed_entries: Dict[str, Dict[str, Any]] = {}
+    repaired = 0
+    for key, raw in entries.items():
+        item = dict(raw)
+        ko = str(item.get("ko") or "")
+        desc = str(item.get("desc") or "")
+        open_delta = (ko.count("(") + ko.count("（")) - (ko.count(")") + ko.count("）"))
+        if open_delta > 0 and desc:
+            depth = open_delta
+            split_at = -1
+            for i, ch in enumerate(desc):
+                if ch in ("(", "（"):
+                    depth += 1
+                elif ch in (")", "）"):
+                    if depth > 0:
+                        depth -= 1
+                elif ch in (":", "：") and depth == 0:
+                    split_at = i
+                    break
+            if split_at > 0:
+                tail = desc[:split_at].strip()
+                item["ko"] = f"{ko}: {tail}"
+                item["desc"] = desc[split_at + 1:].strip()
+                repaired += 1
+        fixed_entries[key] = item
+    return fixed_entries, repaired
 
 
 def _split_keywords(raw: str) -> List[str]:
@@ -78,14 +225,7 @@ def parse_autocomplete_row(tag: str, cat_id: str, count_str: str, raw_desc: str,
     if len(parts) > 1:
         kw_raw = parts[1].strip()
 
-    ext_cat = ""
-    ko = ""
-    desc = head_desc
-    m = _DESC_RE.match(head_desc)
-    if m:
-        ext_cat = (m.group(1) or "").strip()
-        ko = (m.group(2) or "").strip()
-        desc = (m.group(3) or "").strip()
+    ext_cat, ko, desc = _split_title_desc(head_desc)
 
     inference = bool(_INFERENCE_RE.search(ko) or _INFERENCE_RE.search(desc))
     try:
@@ -302,6 +442,273 @@ def _matches_category(primary: str, category: str) -> bool:
     return primary == cat or primary.startswith(cat + "/")
 
 
+class PreparedQuery:
+    """질의 문자열을 1회만 정규화·자모 분해해 여러 엔트리에 재사용한다."""
+
+    __slots__ = (
+        "q", "q_cmp", "hangul", "use_fold", "q_fold",
+        "q_jamo", "q_fold_jamo", "use_jamo", "tokens", "token_specs",
+    )
+
+    def __init__(self, query: str) -> None:
+        self.q = _norm_query(query)
+        self.q_cmp = _compact(self.q)
+        self.hangul = has_hangul(self.q)
+        self.use_fold = self.hangul and len(self.q_cmp) >= 2
+        self.q_fold = loanword_fold(self.q_cmp) if self.use_fold else ""
+        self.q_jamo = hangul_jamo(self.q_cmp) if self.hangul else ""
+        self.q_fold_jamo = hangul_jamo(self.q_fold) if self.use_fold else ""
+        self.use_jamo = self.hangul and len(self.q_jamo) >= 3
+        self.tokens = tuple(t for t in self.q.split(" ") if t)
+        specs = []
+        for tok in self.tokens:
+            t_cmp = _compact(tok)
+            t_hangul = has_hangul(tok)
+            t_fold = loanword_fold(t_cmp) if (t_hangul and len(t_cmp) >= 2) else ""
+            t_jamo = hangul_jamo(t_cmp) if t_hangul else ""
+            if len(t_jamo) < 3:
+                t_jamo = ""
+            t_fold_jamo = hangul_jamo(t_fold) if (t_fold and len(t_jamo) >= 3) else ""
+            specs.append((tok, t_cmp, t_fold, t_jamo, t_fold_jamo))
+        self.token_specs = tuple(specs)
+
+
+class PreparedEntry:
+    """사전 한 항목의 정규화·외래어 완화·자모 색인을 캐싱한다."""
+
+    __slots__ = (
+        "key", "key_cmp",
+        "ko_low", "ko_cmp", "ko_words", "ko_fold", "ko_fold_words", "ko_jamo", "ko_fold_jamo",
+        "kw_items",
+        "desc_low", "_desc_cmp", "_desc_fold", "_hay_raw", "_hay_fold", "_hay_jamo",
+    )
+
+    def __init__(self, key: str, ko: str, kw: Sequence[str], desc: str) -> None:
+        self.key = key
+        self.key_cmp = key.replace(" ", "")
+        self.ko_low = _norm_query(ko)
+        self.ko_cmp = _compact(self.ko_low)
+        self.ko_words = tuple(_split_words(self.ko_low))
+        self.ko_fold = loanword_fold(self.ko_cmp) if self.ko_cmp else ""
+        self.ko_fold_words = tuple(loanword_fold(w) for w in self.ko_words) if self.ko_words else ()
+        self.ko_jamo = hangul_jamo(self.ko_cmp) if self.ko_cmp else ""
+        self.ko_fold_jamo = hangul_jamo(self.ko_fold) if self.ko_fold else ""
+
+        kw_items = []
+        for item in kw:
+            k_low = _norm_query(item)
+            if not k_low:
+                continue
+            k_cmp = _compact(k_low)
+            k_fold = loanword_fold(k_cmp)
+            k_jamo = hangul_jamo(k_cmp)
+            k_fold_jamo = hangul_jamo(k_fold)
+            kw_items.append((k_low, k_cmp, k_fold, k_jamo, k_fold_jamo))
+        self.kw_items = tuple(kw_items)
+
+        self.desc_low = _norm_query(desc)
+        self._desc_cmp: Optional[str] = None
+        self._desc_fold: Optional[str] = None
+        self._hay_raw: Optional[str] = None
+        self._hay_fold: Optional[str] = None
+        self._hay_jamo: Optional[str] = None
+
+    def desc_cmp(self) -> str:
+        if self._desc_cmp is None:
+            self._desc_cmp = _compact(self.desc_low) if self.desc_low else ""
+        return self._desc_cmp
+
+    def desc_fold(self) -> str:
+        if self._desc_fold is None:
+            dc = self.desc_cmp()
+            self._desc_fold = loanword_fold(dc) if dc else ""
+        return self._desc_fold
+
+    def hay_raw(self) -> str:
+        if self._hay_raw is None:
+            parts = [self.key, self.ko_low]
+            parts.extend(k[0] for k in self.kw_items)
+            if self.desc_low:
+                parts.append(self.desc_low)
+            self._hay_raw = " ".join(p for p in parts if p)
+        return self._hay_raw
+
+    def hay_fold(self) -> str:
+        if self._hay_fold is None:
+            parts = [self.key_cmp, self.ko_fold]
+            parts.extend(k[2] for k in self.kw_items)
+            df = self.desc_fold()
+            if df:
+                parts.append(df)
+            self._hay_fold = " ".join(p for p in parts if p)
+        return self._hay_fold
+
+    def hay_jamo(self) -> str:
+        if self._hay_jamo is None:
+            parts = [self.ko_jamo, self.ko_fold_jamo]
+            for k in self.kw_items:
+                parts.append(k[3])
+                parts.append(k[4])
+            self._hay_jamo = " ".join(p for p in parts if p)
+        return self._hay_jamo
+
+
+def prepare_query(query: str) -> PreparedQuery:
+    return PreparedQuery(query)
+
+
+def prepare_entry(key: str, ko: str, kw: Sequence[str], desc: str) -> PreparedEntry:
+    return PreparedEntry(key, ko, kw, desc)
+
+
+def score_prepared(pq: PreparedQuery, pe: PreparedEntry) -> Tuple[int, str]:
+    """JS `extension/engine/glossary.js` 와 동일한 다단계 랭킹 점수를 계산한다."""
+    q = pq.q
+    if not q:
+        return 1, "browse"
+
+    q_cmp = pq.q_cmp
+    use_fold = pq.use_fold
+    q_fold = pq.q_fold
+    use_jamo = pq.use_jamo
+    q_jamo = pq.q_jamo
+    q_fold_jamo = pq.q_fold_jamo
+
+    best = 0
+    reason = ""
+
+    # 1) 영문 태그명
+    key = pe.key
+    if key == q:
+        best, reason = 1000, "en_exact"
+    elif q_cmp != q and pe.key_cmp == q_cmp:
+        best, reason = 870, "en_compact_exact"
+    elif key.startswith(q):
+        best, reason = 850, "en_prefix"
+    elif q_cmp != q and pe.key_cmp.startswith(q_cmp):
+        best, reason = 770, "en_compact_prefix"
+    elif q in key:
+        best, reason = 650, "en_sub"
+    elif q_cmp != q and q_cmp in pe.key_cmp:
+        best, reason = 645, "en_compact_sub"
+
+    # 2) 한글명
+    ko_low = pe.ko_low
+    if ko_low:
+        if ko_low == q:
+            if 900 > best:
+                best, reason = 900, "ko_exact"
+        elif pe.ko_cmp == q_cmp:
+            if 880 > best:
+                best, reason = 880, "ko_compact_exact"
+        elif use_fold and pe.ko_fold == q_fold:
+            if 840 > best:
+                best, reason = 840, "ko_fold_exact"
+        elif ko_low.startswith(q):
+            if 780 > best:
+                best, reason = 780, "ko_prefix"
+        elif pe.ko_cmp.startswith(q_cmp):
+            if 765 > best:
+                best, reason = 765, "ko_compact_prefix"
+        elif q in pe.ko_words:
+            if 760 > best:
+                best, reason = 760, "ko_word"
+        elif use_fold and pe.ko_fold.startswith(q_fold):
+            if 720 > best:
+                best, reason = 720, "ko_fold_prefix"
+        elif use_fold and q_fold in pe.ko_fold_words:
+            if 710 > best:
+                best, reason = 710, "ko_fold_word"
+        elif q in ko_low:
+            if 680 > best:
+                best, reason = 680, "ko_sub"
+        elif q_cmp in pe.ko_cmp:
+            if 670 > best:
+                best, reason = 670, "ko_compact_sub"
+        elif use_fold and q_fold in pe.ko_fold:
+            if 640 > best:
+                best, reason = 640, "ko_fold_sub"
+        elif use_jamo and (pe.ko_jamo.startswith(q_jamo) or (use_fold and pe.ko_fold_jamo.startswith(q_fold_jamo))):
+            if 635 > best:
+                best, reason = 635, "ko_jamo_prefix"
+        elif use_jamo and (q_jamo in pe.ko_jamo or (use_fold and q_fold_jamo in pe.ko_fold_jamo)):
+            if 585 > best:
+                best, reason = 585, "ko_jamo_sub"
+
+    # 3) 키워드 (이미 750점 이상이면 키워드로 갱신 불가하므로 스킵)
+    if best < 750:
+        for k_low, k_cmp, k_fold, k_jamo, k_fold_jamo in pe.kw_items:
+            if k_low == q:
+                if 750 > best:
+                    best, reason = 750, "kw_exact"
+                    break
+            elif k_cmp == q_cmp:
+                if 735 > best:
+                    best, reason = 735, "kw_compact_exact"
+            elif use_fold and k_fold == q_fold:
+                if 705 > best:
+                    best, reason = 705, "kw_fold_exact"
+            elif k_low.startswith(q):
+                if 660 > best:
+                    best, reason = 660, "kw_prefix"
+            elif k_cmp.startswith(q_cmp):
+                if 655 > best:
+                    best, reason = 655, "kw_compact_prefix"
+            elif q in k_low:
+                if 620 > best:
+                    best, reason = 620, "kw_sub"
+            elif q_cmp in k_cmp:
+                if 615 > best:
+                    best, reason = 615, "kw_compact_sub"
+            elif use_fold and k_fold.startswith(q_fold):
+                if 610 > best:
+                    best, reason = 610, "kw_fold_prefix"
+            elif use_fold and q_fold in k_fold:
+                if 595 > best:
+                    best, reason = 595, "kw_fold_sub"
+            elif use_jamo and (k_jamo.startswith(q_jamo) or (use_fold and k_fold_jamo.startswith(q_fold_jamo))):
+                if 575 > best:
+                    best, reason = 575, "kw_jamo_prefix"
+            elif use_jamo and (q_jamo in k_jamo or (use_fold and q_fold_jamo in k_fold_jamo)):
+                if 560 > best:
+                    best, reason = 560, "kw_jamo_sub"
+
+    # 4) 다중 단어 AND 폴백 (공백으로 나눈 모든 단어가 합친 필드에 존재)
+    if best == 0 and len(pq.tokens) > 1:
+        hay_raw = pe.hay_raw()
+        hay_fold: Optional[str] = None
+        hay_jamo: Optional[str] = None
+        matched_all = True
+        for tok, t_cmp, t_fold, t_jamo, t_fold_jamo in pq.token_specs:
+            if tok in hay_raw:
+                continue
+            if t_fold:
+                if hay_fold is None:
+                    hay_fold = pe.hay_fold()
+                if t_fold in hay_fold:
+                    continue
+            if t_jamo:
+                if hay_jamo is None:
+                    hay_jamo = pe.hay_jamo()
+                if t_jamo in hay_jamo or (t_fold_jamo and t_fold_jamo in hay_jamo):
+                    continue
+            matched_all = False
+            break
+        if matched_all:
+            best, reason = 500, "multi_all"
+
+    # 5) 설명문 폴백
+    if best == 0 and pe.desc_low:
+        if q in pe.desc_low:
+            best, reason = 450, "desc_sub"
+        elif q_cmp != q and q_cmp in pe.desc_cmp():
+            best, reason = 440, "desc_compact_sub"
+        elif use_fold and q_fold in pe.desc_fold():
+            best, reason = 430, "desc_fold_sub"
+
+    return best, reason
+
+
 def _score_entry(
     q: str,
     tokens: Sequence[str],
@@ -310,56 +717,9 @@ def _score_entry(
     kw: Sequence[str],
     desc: str,
 ) -> Tuple[int, str]:
-    """JS `extension/engine/glossary.js` 와 동일한 랭킹 점수를 계산한다."""
-    if not q:
-        return 1, "browse"
-
-    best = 0
-    reason = ""
-
-    # 1) 영문 태그명
-    if key == q:
-        best, reason = 1000, "en_exact"
-    elif key.startswith(q):
-        best, reason = max(best, 850), "en_prefix" if 850 > best else reason
-    elif q in key:
-        if 650 > best:
-            best, reason = 650, "en_sub"
-
-    # 2) 한글명
-    ko_low = _norm_query(ko)
-    if ko_low:
-        if ko_low == q and 900 > best:
-            best, reason = 900, "ko_exact"
-        elif ko_low.startswith(q) and 780 > best:
-            best, reason = 780, "ko_prefix"
-        elif q in ko_low and 680 > best:
-            best, reason = 680, "ko_sub"
-
-    # 3) 키워드
-    for item in kw:
-        k_low = _norm_query(item)
-        if not k_low:
-            continue
-        if k_low == q and 750 > best:
-            best, reason = 750, "kw_exact"
-        elif k_low.startswith(q) and 660 > best:
-            best, reason = 660, "kw_prefix"
-        elif q in k_low and 620 > best:
-            best, reason = 620, "kw_sub"
-
-    # 4) 설명문
-    desc_low = _norm_query(desc)
-    if desc_low and q in desc_low and 450 > best:
-        best, reason = 450, "desc_sub"
-
-    # 5) 다중 단어 질의 폴백 (공백으로 나눈 모든 단어가 합친 필드에 존재)
-    if best == 0 and len(tokens) > 1:
-        haystack = " ".join(x for x in (key, ko_low, " ".join(_norm_query(x) for x in kw), desc_low) if x)
-        if all(tok in haystack for tok in tokens):
-            best, reason = 500, "multi_all"
-
-    return best, reason
+    """호환용 단건 스코어 헬퍼."""
+    del tokens
+    return score_prepared(prepare_query(q), prepare_entry(key, ko, kw, desc))
 
 
 def search_glossary(
@@ -373,8 +733,8 @@ def search_glossary(
     limit: int = 30,
 ) -> List[Dict[str, Any]]:
     """한/영 태그 사전 검색. 정본 taxonomy 필터와 등급 필터를 적용해 관련도→사용량 순으로 반환한다."""
-    q = _norm_query(query)
-    tokens = [t for t in q.split(" ") if t]
+    pq = prepare_query(query)
+    q = pq.q
     entries: Mapping[str, Mapping[str, Any]] = (glossary or {}).get("entries") or {}
     max_rank = _rating_rank(max_rating) if max_rating else len(core.RATINGS) - 1
     labels = taxonomy_labels(pack)
@@ -413,7 +773,7 @@ def search_glossary(
         ko = str(entry.get("ko") or "")
         desc = str(entry.get("desc") or "")
         kw = list(entry.get("kw") or ())
-        score, match = _score_entry(q, tokens, key, ko, kw, desc)
+        score, match = score_prepared(pq, prepare_entry(key, ko, kw, desc))
         if key == alias_hit_key and 820 > score:
             score, match = 820, "alias_exact"
         if score <= 0:

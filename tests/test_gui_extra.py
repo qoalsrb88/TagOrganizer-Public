@@ -239,13 +239,14 @@ class WindowExtraTests(unittest.TestCase):
         QTest.qWait(80)
 
     def test_type_filter_lists_extra(self):
+        from gui.models import COL_PRIMARY, COL_TYPE
         self.assertGreaterEqual(self.page.type_combo.findData("extra:user"), 0)
         self.show_extra()
         self.assertEqual(self.page.model.rowCount(), 5)
         row = self.page.model.row_of("aqua legwear")
-        self.assertEqual(self.page.model.data(self.page.model.index(row, 1)), "폐기")
+        self.assertEqual(self.page.model.data(self.page.model.index(row, COL_TYPE)), "폐기")
         wink = self.page.model.row_of("wink")
-        self.assertIn("= one_eye_closed", self.page.model.data(self.page.model.index(wink, 3)))
+        self.assertIn("= one_eye_closed", self.page.model.data(self.page.model.index(wink, COL_PRIMARY)))
 
     def test_edit_extra_row(self):
         self.show_extra()

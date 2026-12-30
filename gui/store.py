@@ -61,7 +61,7 @@ def db_label(db: str) -> str:
 @dataclass
 class Query:
     text: str = ""
-    type: Any = 0                   # None 전체 · danbooru type · EXTRA_ALL · "extra:<DB>" · ORIGINAL · SITE_ALL · "e621:<종류>"
+    type: Any = None                # None 전체 · danbooru type · EXTRA_ALL · "extra:<DB>" · ORIGINAL · SITE_ALL · "e621:<종류>"
     primary: str = ""               # "" 전체 · 메인(clothes) · main/sub · etc · UNCLASSIFIED
     status: str = ""                # "" 전체 · overlay status · AUTO
     rating: Optional[str] = None    # None 전체 · "" 등급 없음 · g/s/q/e
@@ -167,13 +167,16 @@ class Store:
         self._undo_site: List[bool] = []        # undo_stack 과 짝 — 그 변경이 e621.csv 인가
         self.edited: set = set()                # 이번에 연 뒤로 고친 태그(상태 표시줄용)
         self._load_glossary()
+        self._build_search_indexes()
         # 메모리의 분류가 바뀔 때마다 올라간다(미리보기 팩·통계가 다시 만들지 판단)
         self.revision = getattr(self, "revision", 0) + 1
 
     def _load_glossary(self) -> None:
         """로컬 한영 사전 팩(local/glossary.json.gz)을 선택적으로 읽는다. 없거나 손상되면 빈 사전."""
         self.glossary_entries: Dict[str, Dict[str, Any]] = {}
-        self._glossary_search: Dict[str, Tuple[str, str]] = {}
+        self._glossary_ko: Dict[str, str] = {}
+        self._glossary_prepared: List[Tuple[Entry, glossary.PreparedEntry]] = []
+        self._glossary_by_name: Dict[str, glossary.PreparedEntry] = {}
         if self.glossary_path is None:
             return
         try:
@@ -184,11 +187,48 @@ class Store:
             return
         entries = data.get("entries") or {}
         self.glossary_entries = entries
-        for key, item in entries.items():
-            ko = str(item.get("ko") or "").strip().lower()
-            kw = " ".join(str(x).strip().lower() for x in (item.get("kw") or ()) if x)
-            if ko or kw:
-                self._glossary_search[key] = (ko, kw)
+        for e in self.entries:
+            key = e.name.replace("_", " ").lower()
+            item = entries.get(key) or entries.get(e.name.lower())
+            if not item:
+                continue
+            ko = str(item.get("ko") or "").strip()
+            if ko:
+                self._glossary_ko[e.name] = ko
+            pe = glossary.prepare_entry(
+                key,
+                ko,
+                item.get("kw") or (),
+                str(item.get("desc") or ""),
+            )
+            self._glossary_prepared.append((e, pe))
+            self._glossary_by_name[e.name] = pe
+
+    def _build_search_indexes(self) -> None:
+        """메모·비ASCII 태그명 경량 색인을 만든다(매 검색마다 35만 행의 row() 호출을 피한다)."""
+        self._note_index: Dict[str, str] = {}
+        self._non_ascii_entries: List[Entry] = []
+        for e in self.entries:
+            note = (self.row(e.name).get("note") or "").strip().lower()
+            if note:
+                self._note_index[e.name] = note
+            if not e.name.isascii():
+                self._non_ascii_entries.append(e)
+
+    def _refresh_note_index(self, names: Sequence[str]) -> None:
+        for name in names:
+            if name not in self.by_name:
+                self._note_index.pop(name, None)
+                continue
+            note = (self.row(name).get("note") or "").strip().lower()
+            if note:
+                self._note_index[name] = note
+            else:
+                self._note_index.pop(name, None)
+
+    def glossary_ko(self, name: str) -> str:
+        """태그의 한글 사전 표시명(캐시). 없으면 빈 문자열."""
+        return self._glossary_ko.get(name, "")
 
     def glossary_of(self, name: str) -> Optional[Mapping[str, Any]]:
         """태그 이름(밑줄·공백 무관)에 해당하는 로컬 한영 사전 엔트리. 없으면 None."""
@@ -363,12 +403,11 @@ class Store:
         return (auto, AUTO) if auto else ("", "")
 
     def find(self, q: Query) -> List[Entry]:
-        """조건에 맞는 태그를 사용량 순으로. 검색어가 이름·별칭으로 정확히 맞는 태그는 종류 필터와 상관없이 맨 앞."""
+        """조건에 맞는 태그를 반환한다. 검색어가 없으면 사용량 순, 검색어가 있으면 관련도→사용량 순.
+
+        검색어가 이름·별칭으로 정확히 맞는 태그는 종류 필터와 상관없이 맨 앞에 놓는다.
+        """
         text = q.text.strip()
-        needle = text.lower().replace("\\(", "(").replace("\\)", ")")
-        name_needle = needle.replace(" ", "_")
-        space_needle = needle.replace("_", " ")           # 확장 DB 이름은 공백
-        exact = self.resolve(text) if text else None
 
         def type_ok(e: Entry) -> bool:
             t = q.type
@@ -402,36 +441,73 @@ class Store:
                 return False
             return True
 
-        out = []
-        ko_exact: List[Entry] = []
-        has_glossary = bool(self._glossary_search)
-        for e in self.entries:
-            matched_ko_exact = False
-            if text:
-                in_name = name_needle in e.name or space_needle in e.name
-                in_note = needle in (self.row(e.name).get("note") or "").lower()
-                in_glossary = False
-                if not in_name and not in_note and has_glossary:
-                    g = self._glossary_search.get(e.name.replace("_", " ").lower())
-                    if g is not None:
-                        ko_low, kw_low = g
-                        if space_needle in ko_low or space_needle in kw_low:
-                            in_glossary = True
-                            matched_ko_exact = ko_low == space_needle
-                elif has_glossary:
-                    g = self._glossary_search.get(e.name.replace("_", " ").lower())
-                    if g is not None and g[0] == space_needle:
-                        matched_ko_exact = True
-                if not (in_name or in_note or in_glossary):
-                    continue
-            if e.name != exact and keep(e):
-                if matched_ko_exact:
-                    ko_exact.append(e)
-                else:
-                    out.append(e)
-        if ko_exact:
-            out = ko_exact + out
-        if exact and keep(self.by_name[exact], check_type=False):
+        if not text:
+            return [e for e in self.entries if keep(e)]
+
+        needle = text.lower().replace("\\(", "(").replace("\\)", ")")
+        name_needle = needle.replace(" ", "_")
+        space_needle = needle.replace("_", " ")           # 확장 DB 이름은 공백
+        exact = self.resolve(text)
+        pq = glossary.prepare_query(needle)
+
+        # 후보별 최고 관련도 점수 수집 (name -> (score, Entry))
+        scored: Dict[str, Tuple[int, Entry]] = {}
+
+        def record(e: Entry, score: int) -> None:
+            prev = scored.get(e.name)
+            if prev is None or score > prev[0]:
+                scored[e.name] = (score, e)
+
+        # 1) 태그명 매칭 (한글 질의는 비ASCII 태그명만 검사해 35만 건 전수 순회를 피한다)
+        name_pool = self._non_ascii_entries if pq.hangul else self.entries
+        q_cmp = pq.q_cmp
+        for e in name_pool:
+            en = e.name
+            if en == name_needle or en == space_needle:
+                record(e, 1000)
+            elif en.startswith(name_needle) or en.startswith(space_needle):
+                record(e, 850)
+            elif name_needle in en or space_needle in en:
+                record(e, 650)
+            elif not pq.hangul and q_cmp != pq.q and q_cmp in en.replace("_", "").replace(" ", ""):
+                record(e, 645)
+
+        # 2) 한영 사전 매칭 (tools/glossary.py 와 동일한 다단계 스코어링)
+        if self._glossary_prepared:
+            for e, pe in self._glossary_prepared:
+                sc, _ = glossary.score_prepared(pq, pe)
+                if sc > 0:
+                    record(e, sc)
+
+        # 3) 메모 매칭 (메모가 있는 행만 색인 조회)
+        if self._note_index:
+            use_fold = pq.use_fold
+            q_fold = pq.q_fold
+            tokens = pq.tokens
+            for name, note_low in self._note_index.items():
+                if needle in note_low or space_needle in note_low:
+                    e = self.by_name.get(name)
+                    if e is not None:
+                        record(e, 460)
+                elif len(tokens) > 1 and all(tok in note_low for tok in tokens):
+                    e = self.by_name.get(name)
+                    if e is not None:
+                        record(e, 445)
+                elif use_fold and q_fold in glossary.loanword_fold(note_low):
+                    e = self.by_name.get(name)
+                    if e is not None:
+                        record(e, 435)
+
+        # 필터 적용 및 관련도 → 사용량 → 이름 순 정렬
+        ranked: List[Tuple[int, int, str, Entry]] = []
+        for name, (sc, e) in scored.items():
+            if name == exact:
+                continue
+            if keep(e):
+                ranked.append((sc, e.count, name, e))
+        ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        out = [item[3] for item in ranked]
+        if exact and exact in self.by_name and keep(self.by_name[exact], check_type=False):
             out.insert(0, self.by_name[exact])
         return out
 
@@ -564,7 +640,9 @@ class Store:
     def _done(self, changes: List[Change], site: bool = False) -> None:
         self.undo_stack.append(changes)
         self._undo_site.append(site)
-        self.edited.update(n for n, _, _ in changes)
+        changed_names = [n for n, _, _ in changes]
+        self.edited.update(changed_names)
+        self._refresh_note_index(changed_names)
         self.revision += 1
 
     def _run_plan(self, overlay: Dict[str, Dict[str, str]], plan, etc: bool, by: str,
@@ -609,7 +687,9 @@ class Store:
             self.undo_stack.pop()
             self._undo_site.pop()
             self.revision += 1
-            return [n for n, _, _ in changes]
+            reverted = [n for n, _, _ in changes]
+            self._refresh_note_index(reverted)
+            return reverted
         db = next((r.get("db") for _, before, after in changes for r in (before, after) if r.get("db")), "")
         if db:
             self._ensure_extra_unchanged(db)
@@ -617,7 +697,9 @@ class Store:
             self.undo_stack.pop()
             self._undo_site.pop()
             self.revision += 1
-            return [n for n, _, _ in changes]
+            reverted = [n for n, _, _ in changes]
+            self._refresh_note_index(reverted)
+            return reverted
         self._ensure_unchanged()
         current = [(n, dict(self.overlay.get(n) or {}), before) for n, before, _ in changes]
         self._put_back(changes)
@@ -629,7 +711,9 @@ class Store:
         self.undo_stack.pop()
         self._undo_site.pop()
         self.revision += 1
-        return [n for n, _, _ in changes]
+        reverted = [n for n, _, _ in changes]
+        self._refresh_note_index(reverted)
+        return reverted
 
     @staticmethod
     def default_by() -> str:
@@ -823,6 +907,8 @@ class Store:
                 entry = Entry(name, EXTRA_TYPE, 0, tuple(fix.split_list(r.get("aliases"))), db)
                 self.entries.append(entry)
                 self.by_name[name] = entry
+                if not name.isascii():
+                    self._non_ascii_entries.append(entry)
             self.extra_rows[name] = r
         for name, row in replaced.items():
             if not row and name in self.extra_rows:
@@ -830,6 +916,9 @@ class Store:
                 entry = self.by_name.pop(name, None)
                 if entry is not None:
                     self.entries.remove(entry)
+                    if not name.isascii() and entry in self._non_ascii_entries:
+                        self._non_ascii_entries.remove(entry)
+        self._refresh_note_index(list(replaced.keys()))
         self._index_extra()
         self._heads = None
 

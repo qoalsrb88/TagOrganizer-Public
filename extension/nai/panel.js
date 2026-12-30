@@ -7,7 +7,7 @@ import { Model, formatGuessRule, gazeToggle, parseGuessRules, poseToggle, splitI
 import { QuickStage, stageCovers } from "../editor/stage.js";
 import { attachWeightShortcut } from "../editor/weight_input.js";
 import { arrangementFromLayout, compileGuessRules, evaluateGuessPattern, normalizeKey, organize, palette, suggestSimilar, warningText } from "../engine/core.js";
-import { searchGlossary } from "../engine/glossary.js";
+import { isLoneJamo, searchGlossary } from "../engine/glossary.js";
 import { LOCAL_DICT_KEY, formatLocalDictCsv, formatLocalDictJson, listPresets, loadBasePack, loadBoxSettings, loadGlossary, loadImported, loadLocalDict, loadMasters, loadMasterOverrides, loadSettings, putImported, saveBoxSetting, saveLocalDict, saveMasters } from "../engine/store.js";
 import { boxGroup, boxSettings, fieldText, masterDrift, masterOverrides, masterWouldOverwrite, optionsFor, sameLines, sourceText, tidyMasters } from "../engine/text.js";
 
@@ -1356,6 +1356,7 @@ $("show_master").addEventListener("click", () => showView("master"));
 $("show_glossary").addEventListener("click", () => showView("glossary"));
 let glossaryTimer = 0;
 $("glossary_q").addEventListener("input", () => {
+  if (isLoneJamo($("glossary_q").value)) return;
   clearTimeout(glossaryTimer);
   glossaryTimer = setTimeout(renderGlossary, 80);
 });
