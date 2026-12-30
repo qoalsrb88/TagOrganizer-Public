@@ -1043,5 +1043,202 @@ class PreviewArrangeTests(unittest.TestCase):
         self.assertEqual(GuessRulesDialog.parse(GuessRulesDialog.format_rule(rule)), [rule])
 
 
+class FigureTests(unittest.TestCase):
+    """gui/figure.py 순수 계산 — Qt 없이 실행되며 extension/editor/figure.js · stage.js 와 동일 동작."""
+
+    def setUp(self):
+        self.config = tagdb.load_config()
+        self.quick = self.config["rules"]["quick"]
+        self.palette = core.palette(arrangement.config_pack(self.config))
+
+    def test_stage_covers_and_dial_zones(self):
+        from gui import figure
+        covers = figure.stage_covers(self.palette)
+        self.assertEqual(covers["framing"], self.quick["framing"])
+        self.assertEqual(covers["view"], ["front view", "three quarter view", "from side", "from behind", "from above", "from below"])
+        self.assertEqual(figure.stage_covers({"quick": self.palette["quick"]}), {"framing": [], "view": []})
+
+        direction = self.quick["view_dial"]["direction"]
+        height = self.quick["view_dial"]["height"]
+        self.assertEqual(figure.dial_zone(direction, 0, mirrored=True), "front view")
+        self.assertEqual(figure.dial_zone(direction, -45, mirrored=True), "three quarter view")
+        self.assertEqual(figure.dial_zone(direction, 90, mirrored=True), "from side")
+        self.assertEqual(figure.dial_zone(direction, -175, mirrored=True), "from behind")
+        self.assertIsNone(figure.dial_zone(height, 0))
+        self.assertEqual(figure.dial_zone(height, 50), "from above")
+        self.assertEqual(figure.dial_zone(height, -50), "from below")
+
+    def test_view_with_zone_preserves_other_axes_and_conflicts(self):
+        from gui import figure
+        dir_tags = [z["tag"] for z in self.quick["view_dial"]["direction"]]
+        height_tags = [z["tag"] for z in self.quick["view_dial"]["height"]]
+        self.assertEqual(
+            figure.view_with_zone(self.palette, ["three quarter view", "from above", "pov"], dir_tags, "from side"),
+            ["from side", "from above", "pov"],
+        )
+        self.assertEqual(
+            figure.view_with_zone(self.palette, ["three quarter view", "from above"], height_tags, None),
+            ["three quarter view"],
+        )
+        self.assertEqual(
+            figure.view_with_zone(self.palette, ["straight-on"], dir_tags, "from behind"),
+            ["from behind"],
+        )
+        self.assertEqual(
+            figure.view_with_zone(self.palette, ["straight-on"], dir_tags, "from behind", lifted=True),
+            ["straight-on", "from behind"],
+        )
+        self.assertEqual(
+            figure.view_with_zone(self.palette, ["front view"], dir_tags, "from side", add=True),
+            ["front view", "from side"],
+        )
+
+    def test_postures_gaze_and_framing_boxes(self):
+        from gui import figure
+        for tag in self.quick["pose"]:
+            self.assertTrue(tag in figure.POSTURES or tag in figure.LEANS, tag)
+        self.assertEqual(figure.resolve_pose(["lying", "on back"]), ("on back", 0.0))
+        self.assertEqual(figure.resolve_pose(["kneeling", "leaning forward"]), ("kneeling", 30.0))
+        self.assertEqual(figure.resolve_pose(["on back", "bent over"]), ("on back", 0.0))
+
+        front = figure.projector({"azimuth": 0.0, "elevation": 0.0})
+        for tag in (*figure.POSTURES, "bent over"):
+            joints = figure.posed_joints([tag])
+            self.assertEqual(sorted(joints), sorted(figure.FRACTION))
+            samples = [{**s, "s": front(s["p"])} for s in figure.body_samples(joints)]
+            axis = figure.frame_axis(figure.frame_box(samples, (0.0, 1.0), front(joints["head"]), figure.HEAD_R))
+            self.assertEqual(axis, "x" if tag in figure.LYING else "y", tag)
+
+        joints = figure.posed_joints([])
+        samples = [{**s, "s": front(s["p"])} for s in figure.body_samples(joints)]
+        head = front(joints["head"])
+        boxes = {tag: figure.frame_box(samples, span, head, figure.HEAD_R)
+                 for tag, span in self.quick["framing_frame"].items()}
+        full = boxes["full body"]
+        self.assertEqual(figure.nearest_box(boxes, "y", full[1], full[3]), "full body")
+        self.assertLess(boxes["upper body"][3], boxes["cowboy shot"][3])
+        self.assertTrue(figure.gaze_from(["looking at viewer"], joints, {"azimuth": 0.0, "elevation": 0.0})["contact"])
+        self.assertTrue(figure.gaze_from(["facing away"], joints, {"azimuth": 0.0, "elevation": 0.0})["closed"])
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 없음")
+class QuickStageTests(unittest.TestCase):
+    """구도·포즈 카드 + QuickStage(크롭 틀 3D 인형·방향/높이 다이얼) 통합 동작 검증."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config = tagdb.load_config()
+
+    def make(self, config=None):
+        from gui.arrange_panel import ArrangementPanel
+        panel = ArrangementPanel(config or self.config, Path(self._tmp.name, "arrangements"))
+        self.addCleanup(panel.deleteLater)
+        return panel
+
+    @staticmethod
+    def chips(panel, group):
+        return {b.property("tag"): b for b in panel._chips[group].buttons()}
+
+    def test_stage_default_on_hides_covered_chips_and_toggles_cleanly(self):
+        panel = self.make()
+        self.assertIsNotNone(panel.stage)
+        self.assertTrue(panel.stage_on)
+        self.assertTrue(panel.stage_btn.isChecked())
+        self.assertTrue(panel._framing_holder.isHidden())
+        view_chips = self.chips(panel, "view")
+        self.assertTrue(view_chips["front view"].isHidden())
+        self.assertTrue(view_chips["from above"].isHidden())
+        self.assertFalse(view_chips["straight-on"].isHidden())
+        self.assertFalse(view_chips["dutch angle"].isHidden())
+
+        panel.stage_btn.click()
+        self.assertFalse(panel.stage_on)
+        self.assertTrue(panel.stage.isHidden())
+        self.assertFalse(panel._framing_holder.isHidden())
+        self.assertFalse(view_chips["front view"].isHidden())
+        self.assertFalse(view_chips["from above"].isHidden())
+
+    def test_stage_interactions_sync_with_panel_summary_and_reset(self):
+        panel = self.make()
+        panel.resize(960, 320)
+        panel.show()
+        self.addCleanup(panel.hide)
+        QTest.qWait(10)
+
+        stage = panel.stage
+        self.assertEqual(panel.quick_summary.full_text(), "프롬프트 그대로")
+        self.assertTrue(panel.reset_quick_btn.isHidden())
+
+        # 방향 다이얼 오른쪽(from side) 클릭 → 패널 view & 요약 동기화
+        QTest.mouseClick(stage.dir_dial, Qt.LeftButton, Qt.NoModifier, QPoint(70, 44))
+        self.assertEqual(panel.view, "from side")
+        self.assertEqual(stage.dir_read.text(), "from side")
+        self.assertIn("시점: from side", panel.quick_summary.full_text())
+        self.assertFalse(panel.reset_quick_btn.isHidden())
+
+        # Ctrl+클릭으로 front view 추가
+        QTest.mouseClick(stage.dir_dial, Qt.LeftButton, Qt.ControlModifier, QPoint(44, 70))
+        self.assertEqual(panel.view, "front view, from side")
+        self.assertEqual(stage.dir_read.text(), "front view + from side")
+
+        # 높이 다이얼 위쪽(from above) 클릭 → 방향 유지 + 높이 추가
+        QTest.mouseClick(stage.height_dial, Qt.LeftButton, Qt.NoModifier, QPoint(28, 18))
+        self.assertEqual(panel.view, "front view, from side, from above")
+        self.assertEqual(stage.height_read.text(), "from above")
+
+        # 방향 다이얼 가운데 클릭 → 방향만 비우고 높이는 유지
+        QTest.mouseClick(stage.dir_dial, Qt.LeftButton, Qt.NoModifier, QPoint(44, 44))
+        self.assertEqual(panel.view, "from above")
+
+        # 크롭 캔버스 키보드 조작 및 자동 버튼
+        stage.crop_canvas.setFocus()
+        QTest.keyClick(stage.crop_canvas, Qt.Key_Home)
+        self.assertEqual(panel.framing, panel.palette["quick"]["framing"][0])
+        self.assertFalse(stage.crop_auto.isChecked())
+        stage.crop_auto.click()
+        self.assertEqual(panel.framing, "")
+        self.assertTrue(stage.crop_auto.isChecked())
+
+        # 모두 자동(초기화) 버튼
+        panel.set_quick("framing", "portrait")
+        panel.set_quick("gaze", "looking at viewer")
+        panel.reset_quick_btn.click()
+        self.assertEqual((panel.framing, panel.view, panel.gaze, panel.pose), ("", "", "", ""))
+        self.assertEqual(panel.quick_summary.full_text(), "프롬프트 그대로")
+        self.assertTrue(panel.reset_quick_btn.isHidden())
+
+    def test_quick_panel_collapse_responsive_stack_and_old_pack(self):
+        panel = self.make()
+        panel.resize(900, 320)
+        panel.show()
+        self.addCleanup(panel.hide)
+        QTest.qWait(10)
+        self.assertFalse(panel._quick_body._stacked)
+
+        panel.resize(540, 500)
+        QTest.qWait(10)
+        self.assertTrue(panel._quick_body._stacked)
+
+        panel.quick_fold_btn.click()
+        self.assertTrue(panel._quick_body.isHidden())
+        panel.quick_fold_btn.click()
+        self.assertFalse(panel._quick_body.isHidden())
+
+        # framing_frame·view_dial 이 없는 옛 팩에서는 그림 모드가 비활성이고 모든 칩이 보인다
+        old = copy.deepcopy(self.config)
+        old["rules"]["quick"].pop("framing_frame", None)
+        old["rules"]["quick"].pop("view_dial", None)
+        old_panel = self.make(old)
+        self.assertIsNone(old_panel.stage)
+        self.assertFalse(old_panel.stage_on)
+        self.assertTrue(old_panel.stage_btn.isHidden())
+        self.assertFalse(old_panel._framing_holder.isHidden())
+
+
 if __name__ == "__main__":
     unittest.main()

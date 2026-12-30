@@ -254,9 +254,21 @@ def stylesheet(t: Dict[str, str]) -> str:
     QLabel[role="field"][dirty="true"] {{ color:{accent}; font-weight:600; }}
     QLabel[role="muted"] {{ color:{muted}; }}
     QLabel[role="small"] {{ color:{muted}; font-size:11px; }}
+    QLabel[role="stageRead"] {{ color:{muted}; font-size:11px; }}
+    QLabel[role="stageRead"][active="true"] {{ color:{accent}; font-weight:600; }}
+    QLabel[role="quickTitle"] {{ color:{fg}; font-size:12px; font-weight:700; }}
+    QLabel[role="quickSummary"] {{ color:{muted}; font-size:11px; }}
+    QLabel[role="quickSummary"][active="true"] {{ color:{accent}; font-weight:600; }}
     QLabel[role="group"] {{ color:{muted}; font-size:11px; border-left:1px solid {border}; margin-left:4px; padding-left:6px; }}
     QFrame[role="divider"] {{ background:{border}; border:0; min-height:1px; max-height:1px; }}
+    QFrame[role="vDivider"] {{ background:{border}; border:0; min-width:1px; max-width:1px; }}
     QFrame[role="card"] {{ background:{surface}; border:1px solid {border}; border-radius:6px; }}
+    QFrame[role="quickPanel"] {{ background:{surface}; border:1px solid {border}; border-radius:8px; }}
+    QFrame[role="quickHeader"] {{ background:{surface2}; border:0; border-bottom:1px solid {border}; border-top-left-radius:7px; border-top-right-radius:7px; }}
+    QFrame[role="quickHeader"][collapsed="true"] {{ border-bottom:0; border-radius:7px; }}
+    QLabel[role="quickBadge"] {{ background:{accent}; border-radius:3px; min-width:6px; max-width:6px; min-height:6px; max-height:6px; }}
+    QFrame[role="quickPanel"] QPushButton[chip="true"]:!checked {{ background:{bg}; }}
+    QFrame[role="quickPanel"] QPushButton[chip="true"][present="true"]:!checked {{ background:{surface}; border:1px solid {accent}; color:{accent}; }}
     QFrame#banner {{ background:{t['notice_bg']}; border:0; border-bottom:1px solid {t['notice_border']}; }}
     QFrame#banner QLabel {{ color:{t['notice_fg']}; }}
     QLineEdit, QPlainTextEdit, QTextEdit, QComboBox {{ background:{surface}; color:{fg}; border:1px solid {border}; border-radius:6px; padding:5px 8px; selection-background-color:{accent}; selection-color:{on_accent}; }}
@@ -301,6 +313,7 @@ def stylesheet(t: Dict[str, str]) -> str:
     QPushButton[chip="true"]:disabled {{ background:{bg}; color:{disabled}; border-color:{border}; }}
     QPushButton[chip="true"]:checked:disabled {{ background:{surface2}; color:{muted}; }}
     QPushButton[chip="true"][present="true"]:!checked {{ border:1px solid {accent}; color:{accent}; }}
+    QPushButton[chip="true"][mini="true"] {{ padding:1px 9px; min-height:16px; font-size:11px; border-radius:10px; }}
     QPushButton[chip="true"][glyph="true"] {{ padding:2px 10px 2px 6px; }}
     QPushButton[chip="true"][cell="true"] {{ padding:0; border-radius:6px; min-width:{GLYPH_CELL[0]}px; max-width:{GLYPH_CELL[0]}px; min-height:{GLYPH_CELL[1]}px; max-height:{GLYPH_CELL[1]}px; }}
     QPushButton[chip="true"][rating="g"]:!checked:enabled {{ color:{rating_g}; }}

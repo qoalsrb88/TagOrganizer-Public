@@ -26,21 +26,22 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget, QWidgetItem,
+    QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget, QWidgetItem,
 )
 
 import bmk_tag_organizer_core as core
 
-from . import glyphs, theme
+from . import figure, glyphs, theme
 from .arrangement import (
     SHARE_ID, Model, config_pack, list_entries, parse_text, read_file, share_id, slug, split_items, tolerate,
     write_file,
 )
 from .chunks import ChunkCanvas, GapButton
+from .stage import QuickStage
 
 UNDO_LIMIT = 100
 GAZE_ROWS = (("looking", "looking: 눈이 보일 때"), ("facing", "facing: 눈을 감거나 가렸을 때"))
@@ -110,6 +111,10 @@ class FlowLayout(QLayout):
             if item.isEmpty():          # 숨긴 칩은 자리를 차지하지 않는다
                 continue
             hint = item.sizeHint()
+            if rect.width() > 0 and hint.width() > rect.width():
+                w = rect.width()
+                h = item.heightForWidth(w) if item.hasHeightForWidth() else hint.height()
+                hint = QSize(w, h)
             if lines[-1] and x + hint.width() > rect.right():
                 lines.append([])
                 x = rect.x()
@@ -440,6 +445,95 @@ class GuessRulesDialog(QDialog):
         self.accept()
 
 
+class _ElidedLabel(QLabel):
+    """폭이 좁아지면 끝을 말줄임(…)으로 깔끔하게 줄이는 한 줄 라벨(창 최소 폭을 늘리지 않는다)."""
+
+    def __init__(self, text: str = "", role: str = "quickSummary", parent=None) -> None:
+        super().__init__(parent)
+        self._full = text
+        self.setProperty("role", role)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._refresh()
+
+    def setText(self, text: str) -> None:
+        self._full = text
+        self._refresh()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        w = self.contentsRect().width()
+        shown = QFontMetrics(self.font()).elidedText(self._full, Qt.TextElideMode.ElideRight, w) if w > 8 else self._full
+        super().setText(shown)
+
+
+class _QuickBody(QWidget):
+    """그림 조작(QuickStage)과 칩 줄을 폭이 충분하면 좌우로, 좁으면 위아래로 놓는 반응형 본문."""
+
+    STACK_BELOW = 640
+
+    def __init__(self, stage: Optional[QuickStage], rows: QWidget, parent=None) -> None:
+        super().__init__(parent)
+        self.stage = stage
+        self.rows = rows
+        self.divider = QFrame()
+        self.divider.setProperty("role", "vDivider")
+        self._stacked = False
+        self._box = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._box.setContentsMargins(0, 0, 0, 0)
+        self._box.setSpacing(theme.SPACE[2])
+        if stage is not None:
+            self._box.addWidget(stage, 0, Qt.AlignmentFlag.AlignTop)
+            self._box.addWidget(self.divider)
+        else:
+            self.divider.hide()
+        self._box.addWidget(rows, 1)
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        if self.stage is None or self.stage.isHidden():
+            return hint
+        margins = self.contentsMargins()
+        min_w = max(self.stage.sizeHint().width(), self.rows.minimumSizeHint().width()) + margins.left() + margins.right()
+        return QSize(min_w, hint.height())
+
+    def sync_stage_visible(self, visible: bool) -> None:
+        if self.stage is not None:
+            self.stage.setVisible(visible)
+        self.divider.setVisible(visible and self.stage is not None)
+        self._update_direction()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_direction()
+
+    def _update_direction(self) -> None:
+        want_stack = (
+            self.stage is not None
+            and not self.stage.isHidden()
+            and self.width() > 0
+            and self.width() < self.STACK_BELOW
+        )
+        if want_stack == self._stacked:
+            return
+        self._stacked = want_stack
+        self._box.setDirection(
+            QBoxLayout.Direction.TopToBottom if want_stack else QBoxLayout.Direction.LeftToRight
+        )
+        if self.stage is not None:
+            self._box.setAlignment(
+                self.stage,
+                Qt.AlignmentFlag.AlignHCenter if want_stack else Qt.AlignmentFlag.AlignTop,
+            )
+        self.divider.setProperty("role", "divider" if want_stack else "vDivider")
+        theme.repolish(self.divider)
+
+
 class ArrangementPanel(QWidget):
     changed = Signal()                      # 미리보기를 다시 돌릴 때(배열·덮어쓰기·추정 켜기)
     local_guess_saved = Signal(dict, object) # (개인 전역 규칙, 편집 시작 시점 파일 sha256)
@@ -455,6 +549,7 @@ class ArrangementPanel(QWidget):
         self.gaze = ""                          # 고른 시선 태그(쉼표로 여럿)
         self.pose = ""                          # 고른 포즈 태그(쉼표로 여럿)
         self._view_lifted = False               # 프롬프트에 시점 규칙을 끄는 형식이 있음(report 의 view_lifted)
+        self._present: set = set()              # 프롬프트에 원래 든 태그(그림 점선 힌트용)
         self.source = "layout:default"          # layout:<id> / 파일 경로 / ""(가져왔고 아직 저장 안 함)
         self.undo_stack: List[str] = []
         self.redo_stack: List[str] = []
@@ -462,6 +557,11 @@ class ArrangementPanel(QWidget):
         self._blocked: Dict[str, set] = {}                     # report 의 gaze_blocked·pose_blocked
         self._picked: Optional[QLabel] = None                   # 시선 격자 옆의 고른 태그 이름
         self._pose_heads: List[Tuple[QWidget, List[str]]] = []  # 포즈 묶음 머리(이름표 + 첫 칩)와 묶음의 태그
+        self._staged: Dict[str, set] = {"framing": set(), "view": set()}
+        self.stage: Optional[QuickStage] = None
+        self.stage_on: bool = False
+        self._framing_holder: Optional[QWidget] = None
+        self._quick_collapsed: bool = False
         self._eval_pack = None
         self._set_config(config)
         self.model = Model(core.arrangement_from_layout(self.vpack, "default"))
@@ -529,6 +629,59 @@ class ArrangementPanel(QWidget):
         holder.setLayout(top)
         layout.addWidget(holder)
 
+        # 구도·포즈 세팅 카드(배열 툴바·청크 화면과 뚜렷하게 구분되는 surface 카드 + 그림 조작 Stage)
+        self.quick_panel = QFrame()
+        self.quick_panel.setProperty("role", "quickPanel")
+        qpanel_layout = QVBoxLayout(self.quick_panel)
+        qpanel_layout.setContentsMargins(0, 0, 0, 0)
+        qpanel_layout.setSpacing(0)
+
+        covers = figure.stage_covers(self.palette)
+        self._staged = {"framing": set(covers["framing"]), "view": set(covers["view"])}
+        has_stage = bool(covers["framing"] or covers["view"])
+
+        self._quick_header = QFrame()
+        self._quick_header.setProperty("role", "quickHeader")
+        qhead = QHBoxLayout(self._quick_header)
+        qhead.setContentsMargins(theme.SPACE[2], 4, theme.SPACE[1], 4)
+        qhead.setSpacing(theme.SPACE[1])
+        badge = QLabel()
+        badge.setProperty("role", "quickBadge")
+        qhead.addWidget(badge)
+        qhead.addWidget(theme.caption("구도 · 포즈", "quickTitle"))
+        self.quick_summary = _ElidedLabel("프롬프트 그대로", "quickSummary")
+        qhead.addWidget(self.quick_summary, 1)
+
+        self.stage_btn = QPushButton("그림")
+        self.stage_btn.setProperty("chip", True)
+        self.stage_btn.setProperty("mini", True)
+        self.stage_btn.setCheckable(True)
+        self.stage_btn.setToolTip("크롭 틀(3D 인형)과 방향·높이 다이얼로 조작합니다. 끄면 모든 크롭·시점 칩으로 전환합니다")
+        self.stage_btn.toggled.connect(self.set_stage_mode)
+        self.stage_btn.setVisible(has_stage)
+        qhead.addWidget(self.stage_btn)
+
+        self.reset_quick_btn = theme.ghost(QPushButton("모두 자동"))
+        self.reset_quick_btn.setToolTip("크롭·시점·시선·포즈 덮어쓰기를 모두 자동으로 되돌립니다")
+        self.reset_quick_btn.clicked.connect(self.reset_quick)
+        self.reset_quick_btn.setVisible(False)
+        qhead.addWidget(self.reset_quick_btn)
+
+        self.quick_fold_btn = theme.tool(QPushButton(), "chevron-up", "구도·포즈 세팅 접기 / 펼치기")
+        self.quick_fold_btn.clicked.connect(lambda: self.set_quick_collapsed(not self._quick_collapsed))
+        qhead.addWidget(self.quick_fold_btn)
+        qpanel_layout.addWidget(self._quick_header)
+
+        if has_stage:
+            self.stage = QuickStage(self.palette, self.quick_panel)
+            self.stage.framing_changed.connect(self._stage_framing)
+            self.stage.view_changed.connect(self._stage_view)
+
+        rows_widget = QWidget()
+        rows_layout = QVBoxLayout(rows_widget)
+        rows_layout.setContentsMargins(0, 0, 0, 0)
+        rows_layout.setSpacing(6)
+
         rules = self.config["rules"]
         hides = {}
         for gate in (rules.get("framing") or {}).get("gates", ()) + (rules.get("view") or {}).get("gates", ()):
@@ -554,22 +707,30 @@ class ArrangementPanel(QWidget):
                 flow.addWidget(chip)
             buttons.buttonClicked.connect(lambda b, g=group: self._quick(g, b.property("tag")))
             self._chips[group] = buttons
-            holder = QWidget()
-            holder.setLayout(flow)
-            layout.addWidget(holder)
+            fholder = QWidget()
+            fholder.setLayout(flow)
+            self._framing_holder = fholder
+            rows_layout.addWidget(fholder)
         lift = set(self.palette.get("view_lift") or ())
-        self._build_multi(layout, "view", "시점", {
+        self._build_multi(rows_layout, "view", "시점", {
             tag: "부딪치는 시점도 함께 고를 수 있게 합니다(크롭·시점 규칙을 끔)" if tag in lift
             else "프롬프트의 시점 태그를 고른 태그들로 바꿉니다 — 여러 개 고를 수 있음"
             + (f" — 가리는 부위: {hides[tag]}" if tag in hides else "")
             for tag in self.palette["quick"].get("view") or ()})
-        self._build_multi(layout, "gaze", "시선", {
+        self._build_multi(rows_layout, "gaze", "시선", {
             tag: "프롬프트의 시선 태그를 고른 태그들로 바꿉니다("
             + ("눈을 감거나 가렸을 때, 눈 색·눈매 태그를 뺌" if tag.startswith("facing") else "눈이 보일 때") + ") — 여러 개 고를 수 있음"
             for tag in self.palette["quick"].get("gaze") or ()})
-        self._build_multi(layout, "pose", "포즈", {
+        self._build_multi(rows_layout, "pose", "포즈", {
             tag: "프롬프트의 자세 태그를 고른 태그들로 바꿉니다(장소 태그는 남김) — 여러 개 고를 수 있음"
             for tag in self.palette["quick"].get("pose") or ()})
+        rows_layout.addStretch(1)
+
+        self._quick_body = _QuickBody(self.stage, rows_widget, self.quick_panel)
+        self._quick_body.setContentsMargins(theme.SPACE[2], theme.SPACE[1], theme.SPACE[2], theme.SPACE[1])
+        qpanel_layout.addWidget(self._quick_body)
+        layout.addWidget(self.quick_panel)
+        self.set_stage_mode(has_stage, save=False)
 
         # 청크 화면은 따로(self.board): 미리보기 탭이 색 미리보기 옆에 놓는다
         self.board = QWidget()
@@ -676,6 +837,7 @@ class ArrangementPanel(QWidget):
                 cell.setSizePolicy(policy)
                 table.addWidget(cell, r, c, Qt.AlignCenter)
         self._picked = theme.caption("", "muted")
+        self._picked.setWordWrap(True)
         rest = FlowLayout(spacing=theme.SPACE[0])
         rest.addWidget(self._picked)
         for tag, tip in tips.items():
@@ -740,6 +902,7 @@ class ArrangementPanel(QWidget):
                                 for cid, (k, r, names) in counts.items()})
         present = {row.get("key") for row in report.get("tokens", ()) if row.get("kind") == "tag"
                    and not row.get("injected")}
+        self._present = present
         for group, buttons in self._chips.items():
             for b in buttons.buttons():
                 tag = b.property("tag")
@@ -763,12 +926,113 @@ class ArrangementPanel(QWidget):
         for head, tags in self._pose_heads:
             head.setVisible(any(tag not in blocked for tag in tags))
         self._update_picked()
+        self._sync_stage()
+        self._update_quick_summary()
 
     def restyle(self) -> None:
-        """테마를 바꾼 뒤: 칩 그림은 스타일시트가 칠하지 않아 새 색으로 다시 그린다."""
+        """테마를 바꾼 뒤: 칩 그림과 그림 조작(QuickStage)을 새 테마 색으로 다시 그린다."""
         for buttons in self._chips.values():
             for b in buttons.buttons():
                 _paint_glyph(b)
+        if self.stage is not None:
+            self.stage.repaint_all()
+
+    def set_stage_mode(self, on: bool, save: bool = True) -> None:
+        """그림 조작(크롭 틀 + 방향·높이 다이얼) 켜기/끄기. 켜면 그림이 맡는 칩은 숨긴다."""
+        want = bool(on) and self.stage is not None
+        self.stage_on = want
+        self.stage_btn.blockSignals(True)
+        self.stage_btn.setChecked(want)
+        self.stage_btn.blockSignals(False)
+        self._quick_body.sync_stage_visible(want)
+        if "framing" in self._chips:
+            covered = self._staged["framing"]
+            leftover = False
+            for b in self._chips["framing"].buttons():
+                tag = b.property("tag")
+                if tag:
+                    hide = want and tag in covered
+                    b.setVisible(not hide)
+                    if not hide:
+                        leftover = True
+            if self._framing_holder is not None:
+                self._framing_holder.setVisible(not (want and not leftover))
+        if "view" in self._chips:
+            covered = self._staged["view"]
+            for b in self._chips["view"].buttons():
+                tag = b.property("tag")
+                if tag:
+                    b.setVisible(not (want and tag in covered))
+        if save and self.settings is not None:
+            self.settings.setValue("arrangement_stage", want)
+        self._sync_stage()
+
+    def set_quick_collapsed(self, collapsed: bool, save: bool = True) -> None:
+        """구도·포즈 카드 본문 접기/펼치기(머리글 요약은 유지)."""
+        self._quick_collapsed = bool(collapsed)
+        self._quick_body.setVisible(not self._quick_collapsed)
+        self._quick_header.setProperty("collapsed", self._quick_collapsed)
+        theme.repolish(self._quick_header)
+        theme.decorate(self.quick_fold_btn, "chevron-down" if self._quick_collapsed else "chevron-up")
+        if save and self.settings is not None:
+            self.settings.setValue("arrangement_quick_collapsed", self._quick_collapsed)
+
+    def reset_quick(self) -> None:
+        """크롭·시점·시선·포즈 덮어쓰기를 모두 자동으로 되돌린다."""
+        changed = any((self.framing, self.view, self.gaze, self.pose))
+        self.framing = ""
+        self.view = ""
+        self.gaze = ""
+        self.pose = ""
+        for group, buttons in self._chips.items():
+            for b in buttons.buttons():
+                is_auto = not b.property("tag")
+                b.setChecked(is_auto)
+                if group in ("view", "gaze", "pose"):
+                    b.setText(_chip_text(b, is_auto))
+        self._update_picked()
+        self._sync_stage()
+        self._update_quick_summary()
+        if changed:
+            self.changed.emit()
+
+    def _sync_stage(self) -> None:
+        if self.stage is not None:
+            self.stage.set_state(
+                framing=self.framing,
+                view=split_items(self.view),
+                pose=split_items(self.pose),
+                gaze=split_items(self.gaze),
+                present=self._present,
+                lifted=self._view_lifted,
+            )
+
+    def _update_quick_summary(self) -> None:
+        parts: List[str] = []
+        if self.framing:
+            parts.append(f"크롭: {self.framing}")
+        if self.view:
+            parts.append(f"시점: {self.view}")
+        gaze_active = [t for t in split_items(self.gaze) if t not in self._blocked.get("gaze", set())]
+        if gaze_active:
+            parts.append("시선: " + (", ".join(gaze_active[:2]) + (f" 외 {len(gaze_active) - 2}" if len(gaze_active) > 2 else "")))
+        pose_active = [t for t in split_items(self.pose) if t not in self._blocked.get("pose", set())]
+        if pose_active:
+            parts.append("포즈: " + (", ".join(pose_active[:2]) + (f" 외 {len(pose_active) - 2}" if len(pose_active) > 2 else "")))
+        active = bool(parts)
+        summary = " · ".join(parts) if active else "프롬프트 그대로"
+        self.quick_summary.setText(summary)
+        self.quick_summary.setToolTip(summary if active else "")
+        if self.quick_summary.property("active") != active:
+            self.quick_summary.setProperty("active", active)
+            theme.repolish(self.quick_summary)
+        self.reset_quick_btn.setVisible(any((self.framing, self.view, self.gaze, self.pose)))
+
+    def _stage_framing(self, tag: str) -> None:
+        self.set_quick("framing", tag)
+
+    def _stage_view(self, tags: Sequence[str]) -> None:
+        self._set_multi("view", tags)
 
     def _update_picked(self) -> None:
         if self._picked is not None:
@@ -792,6 +1056,8 @@ class ArrangementPanel(QWidget):
 
     def _quick(self, group: str, tag: str) -> None:
         setattr(self, group, tag or "")
+        self._sync_stage()
+        self._update_quick_summary()
         self.changed.emit()
 
     def set_quick(self, group: str, tag: str) -> None:
@@ -1004,9 +1270,15 @@ class ArrangementPanel(QWidget):
     def _restore(self) -> None:
         last = self.settings.value("arrangement") if self.settings is not None else None
         guess = self.settings.value("arrangement_guess") if self.settings is not None else None
+        stage_saved = self.settings.value("arrangement_stage") if self.settings is not None else None
+        collapsed_saved = self.settings.value("arrangement_quick_collapsed") if self.settings is not None else None
         self.guess_box.blockSignals(True)
         self.guess_box.setChecked(guess in (True, "true"))
         self.guess_box.blockSignals(False)
+        if stage_saved is not None:
+            self.set_stage_mode(stage_saved in (True, "true", 1, "1"), save=False)
+        if collapsed_saved is not None:
+            self.set_quick_collapsed(collapsed_saved in (True, "true", 1, "1"), save=False)
         if isinstance(last, str) and last and not self._open(last, quiet=True):
             last = None
         if not last:
